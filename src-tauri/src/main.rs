@@ -27,7 +27,9 @@ const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/LesMeilleurs/wps-gdrive-sync/releases/latest";
 
 #[cfg(target_os = "macos")]
-const ICON_MAC_TEMPLATE: &[u8] = include_bytes!("../icons/trayTemplate.png");
+const ICON_MAC_TEMPLATE: &[u8] = include_bytes!("../icons/trayTemplate@2x.png");
+#[cfg(target_os = "macos")]
+const ICON_MAC_TEMPLATE_PAUSED: &[u8] = include_bytes!("../icons/trayTemplate-paused.png");
 #[cfg(not(target_os = "macos"))]
 const ICON_WIN_IDLE: &[u8] = include_bytes!("../icons/tray-win.png");
 #[cfg(not(target_os = "macos"))]
@@ -71,8 +73,11 @@ struct OAuthCommandResult {
 fn select_tray_icon(status: &SyncStatusCode) -> Image<'static> {
     #[cfg(target_os = "macos")]
     {
-        let _ = status;
-        Image::from_bytes(ICON_MAC_TEMPLATE).expect("valid macOS tray template PNG")
+        let bytes = match status {
+            SyncStatusCode::Paused | SyncStatusCode::PausedLowData => ICON_MAC_TEMPLATE_PAUSED,
+            _ => ICON_MAC_TEMPLATE,
+        };
+        Image::from_bytes(bytes).expect("valid macOS Retina tray template PNG")
     }
     #[cfg(not(target_os = "macos"))]
     {
