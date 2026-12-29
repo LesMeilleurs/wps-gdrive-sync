@@ -306,6 +306,19 @@ fn cancel_pending_delete(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+fn skip_pending_delete(state: State<'_, AppState>) {
+    state.engine.skip_pending_delete();
+}
+
+#[tauri::command]
+async fn pull_pending_delete(
+    state: State<'_, AppState>,
+    pair_id: String,
+) -> Result<usize, String> {
+    state.engine.pull_pending_delete(&pair_id).await
+}
+
+#[tauri::command]
 fn refresh_network(state: State<'_, AppState>) -> NetworkStatus {
     state.engine.refresh_network()
 }
@@ -802,6 +815,8 @@ fn main() {
             trigger_sync,
             approve_pending_delete,
             cancel_pending_delete,
+            skip_pending_delete,
+            pull_pending_delete,
             refresh_network,
             detect_paths,
             pick_directory,

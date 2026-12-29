@@ -1,10 +1,26 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GDriveMode {
     LocalFolder,
     GoogleApi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PairSyncMode {
+    /// 安全单向镜像（三方快照：只删本机见过且真删的文件，保护云端新文件与云端新版）
+    #[default]
+    SafeMirror,
+    /// 双向智能同步（多台电脑协同：自动拉回云端新文件/新版，冲突保留副本）
+    Bidirectional,
+    /// 按日期归档备份（专为 WPS 云文档缓存设计：只增不删，按 YYYY-MM-DD/ 归档）
+    DateArchive,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,6 +68,10 @@ pub struct FolderPair {
     pub local_wps_dir: String,
     pub gdrive_subfolder: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub sync_mode: PairSyncMode,
+    #[serde(default = "default_true")]
+    pub flatten_date_archive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -76,6 +96,10 @@ pub struct AppConfig {
     pub gdrive_local_root: String,
     pub pairs: Vec<FolderPair>,
     pub google_api: GoogleApiConfig,
+    #[serde(default = "default_true")]
+    pub office_whitelist_enabled: bool,
+    #[serde(default = "crate::config::default_allowed_extensions")]
+    pub allowed_extensions: Vec<String>,
     pub ignore_patterns: Vec<String>,
     pub max_file_size_mb: u64,
     pub delete_policy: DeletePolicy,
@@ -136,6 +160,8 @@ pub struct PendingDeleteWarning {
     pub delete_count: usize,
     pub total_remote_files: usize,
     pub sample_paths: Vec<String>,
+    #[serde(default)]
+    pub all_paths: Vec<String>,
     pub created_at: String,
 }
 
@@ -145,7 +171,7 @@ pub struct SyncActivityItem {
     pub id: String,
     pub timestamp: String,
     pub pair_name: String,
-    pub action: String, // added | updated | deleted | folder_created | folder_deleted | pullback | error
+    pub action: String, // added | updated | deleted | archived | pulled | conflict | protected | folder_created | folder_deleted | pullback | error
     pub relative_path: String,
     pub local_full_path: Option<String>,
     pub size_bytes: Option<u64>,
@@ -188,6 +214,8 @@ pub struct LogEntry {
 #[serde(rename_all = "camelCase")]
 pub struct DetectedPaths {
     pub wps_candidates: Vec<String>,
+    #[serde(default)]
+    pub wps_cache_candidates: Vec<String>,
     pub gdrive_candidates: Vec<String>,
 }
 

@@ -1,9 +1,14 @@
 use crate::config::ConfigStore;
-use crate::gdrive_api::{sync_google_api_mirror, GoogleApiSyncOptions};
+use crate::gdrive_api::{
+    pull_remote_paths_gdrive_api, sync_google_api_mirror, GoogleApiSyncOptions,
+};
 use crate::ignore::IgnoreMatcher;
-use crate::local_adapter::{sync_local_folder_mirror, LocalSyncOptions, PairSyncOutcome};
+use crate::local_adapter::{
+    pull_remote_paths_local, sync_local_folder_mirror, LocalSyncOptions,
+};
 use crate::logger::AppLogger;
 use crate::network::{NetworkProbe, SystemNetworkProbe};
+use crate::state::BaselineStore;
 use crate::types::{
     AppConfig, GDriveMode, NetworkStatus, PendingDeleteWarning, SyncActivityItem, SyncProgress,
     SyncStateSnapshot, SyncStats, SyncStatusCode,
@@ -52,6 +57,7 @@ impl Default for EngineStateInner {
 
 pub struct SyncEngine {
     pub config_store: Arc<ConfigStore>,
+    pub baseline_store: Arc<BaselineStore>,
     pub logger: Arc<AppLogger>,
     network_probe: Arc<dyn NetworkProbe>,
     state: Arc<RwLock<EngineStateInner>>,
@@ -79,9 +85,11 @@ impl SyncEngine {
         logger: Arc<AppLogger>,
         network_probe: Arc<dyn NetworkProbe>,
     ) -> Arc<Self> {
+        let baseline_store = Arc::new(BaselineStore::new(config_store.config_dir()));
         let (state_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             config_store,
+            baseline_store,
             logger,
             network_probe,
             state: Arc::new(RwLock::new(EngineStateInner::default())),
@@ -93,6 +101,15 @@ impl SyncEngine {
             reconcile_handle: Mutex::new(None),
             debounce_tx: Mutex::new(None),
         })
+    }
+
+    fn build_matcher(cfg: &AppConfig, excluded_top: Vec<String>, max_mb: u64) -> IgnoreMatcher {
+        let allowed = if cfg.office_whitelist_enabled {
+            Some(cfg.allowed_extensions.as_slice())
+        } else {
+            None
+        };
+        IgnoreMatcher::with_whitelist(&cfg.ignore_patterns, excluded_top, max_mb, allowed)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SyncStateSnapshot> {
@@ -216,7 +233,6 @@ impl SyncEngine {
             loop {
                 tokio::select! {
                     Some(reason) = rx.recv() => {
-                        // Drain burst events during debounce window
                         let deadline = tokio::time::sleep(Duration::from_millis(debounce_ms));
                         tokio::pin!(deadline);
                         loop {
@@ -249,7 +265,7 @@ impl SyncEngine {
             } else {
                 vec![]
             };
-            let matcher = IgnoreMatcher::new(&cfg.ignore_patterns, excluded_top, 0);
+            let matcher = Self::build_matcher(&cfg, excluded_top, 0);
             let tx_clone = tx.clone();
             let root_clone = watch_root.clone();
             let pair_name = pair.name.clone();
@@ -265,7 +281,14 @@ impl SyncEngine {
                                     .map(|c| c.as_os_str().to_string_lossy())
                                     .collect::<Vec<_>>()
                                     .join("/");
-                                !rel_posix.is_empty() && !matcher.is_ignored_path(&rel_posix)
+                                if rel_posix.is_empty() || matcher.is_ignored_path(&rel_posix) {
+                                    return false;
+                                }
+                                if p.is_dir() {
+                                    true
+                                } else {
+                                    matcher.is_allowed_file(&rel_posix)
+                                }
                             })
                             .unwrap_or(true)
                     });
@@ -358,15 +381,125 @@ impl SyncEngine {
         self.sync_now("approved_bulk_delete").await
     }
 
+    /// Keeps the pending-delete files on Google Drive permanently (suppresses repeated delete warnings)
+    /// until those files appear locally again.
+    pub fn skip_pending_delete(&self) {
+        let pending = {
+            let mut g = self.state.write().unwrap();
+            let pd = g.pending_delete.take();
+            g.status = SyncStatusCode::Idle;
+            g.status_message = "已保留云端文件并跳过删除，不再重复提醒".to_string();
+            pd
+        };
+        if let Some(pd) = pending {
+            let paths = if pd.all_paths.is_empty() {
+                pd.sample_paths
+            } else {
+                pd.all_paths
+            };
+            let count = paths.len();
+            let _ = self.baseline_store.mark_kept_remote(&pd.pair_id, &paths);
+            self.logger.info(format!(
+                "用户选择「保留云端并跳过删除」：任务「{}」共保留 {} 个云端文件。",
+                pd.pair_name, count
+            ));
+        }
+        self.emit_snapshot();
+    }
+
+    /// Alias kept for IPC backward compatibility: delegates to skip_pending_delete so it stops nagging.
     pub fn cancel_pending_delete(&self) {
+        self.skip_pending_delete();
+    }
+
+    /// Pulls the pending-delete files from Google Drive back into the local WPS directory.
+    pub async fn pull_pending_delete(self: &Arc<Self>, pair_id: &str) -> Result<usize, String> {
+        let _guard = self.sync_mutex.lock().await;
+        let pending = {
+            let g = self.state.read().unwrap();
+            g.pending_delete.clone()
+        };
+        let Some(pd) = pending else {
+            return Ok(0);
+        };
+        if pd.pair_id != pair_id {
+            return Err("未找到匹配的待处理删除任务".to_string());
+        }
+        let cfg = self.config_store.get();
+        let Some(pair) = cfg.pairs.iter().find(|p| p.id == pair_id).cloned() else {
+            return Err("未找到对应的同步目录任务".to_string());
+        };
+        let paths = if pd.all_paths.is_empty() {
+            pd.sample_paths.clone()
+        } else {
+            pd.all_paths.clone()
+        };
+
         {
             let mut g = self.state.write().unwrap();
-            g.pending_delete = None;
-            g.status = SyncStatusCode::Idle;
-            g.status_message = "已取消本次大批量删除，文件保持原状".to_string();
+            g.status = SyncStatusCode::Syncing;
+            g.status_message = format!("正在从 Google Drive 拉回 {} 个文件到本机...", paths.len());
         }
-        self.logger.info("用户取消了大批量删除操作。");
         self.emit_snapshot();
+
+        let pulled_res = match cfg.gdrive_mode {
+            GDriveMode::LocalFolder => {
+                let gd_root = PathBuf::from(&cfg.gdrive_local_root);
+                pull_remote_paths_local(
+                    &pair,
+                    &gd_root,
+                    &paths,
+                    &self.baseline_store,
+                    &self.cancel_flag,
+                    &self.logger,
+                )
+            }
+            GDriveMode::GoogleApi => {
+                pull_remote_paths_gdrive_api(
+                    &pair,
+                    &cfg.google_api,
+                    &cfg.proxy_url,
+                    &paths,
+                    &self.baseline_store,
+                    &self.cancel_flag,
+                    &self.logger,
+                )
+                .await
+            }
+        };
+
+        match pulled_res {
+            Ok(n) => {
+                {
+                    let mut g = self.state.write().unwrap();
+                    g.pending_delete = None;
+                    g.status = SyncStatusCode::Idle;
+                    g.status_message = format!("已从 Google Drive 拉回 {} 个文件到本机", n);
+                }
+                self.push_activity(SyncActivityItem {
+                    id: format!("{:x}", rand::random::<u64>()),
+                    timestamp: Utc::now().to_rfc3339(),
+                    pair_name: pair.name,
+                    action: "pulled".to_string(),
+                    relative_path: format!("从云端拉回 {} 个文件", n),
+                    local_full_path: Some(pair.local_wps_dir),
+                    size_bytes: None,
+                    message: None,
+                });
+                self.emit_snapshot();
+                Ok(n)
+            }
+            Err(e) => {
+                {
+                    let mut g = self.state.write().unwrap();
+                    g.last_error = Some(e.clone());
+                    g.status = SyncStatusCode::Error;
+                    g.status_message = format!("拉回失败：{e}");
+                }
+                self.emit_snapshot();
+                Err(e)
+            }
+        }
     }
 
     pub async fn sync_now(self: &Arc<Self>, reason: &str) -> bool {
@@ -428,6 +561,7 @@ impl SyncEngine {
             g.status = SyncStatusCode::Scanning;
             g.status_message = "正在扫描 WPS 与 Google Drive 差异...".to_string();
             g.last_error = None;
+            g.pending_delete = None;
             g.progress = SyncProgress {
                 phase: "scanning".to_string(),
                 current_file: "扫描目录结构...".to_string(),
@@ -445,10 +579,14 @@ impl SyncEngine {
         let mut total_added = 0usize;
         let mut total_updated = 0usize;
         let mut total_deleted = 0usize;
+        let mut total_pulled = 0usize;
+        let mut total_archived = 0usize;
+        let mut total_protected = 0usize;
         let mut total_folder_changes = 0usize;
         let mut total_pullback = 0usize;
         let mut tracked_files = 0usize;
         let mut tracked_folders = 0usize;
+        let mut first_pending_delete: Option<PendingDeleteWarning> = None;
 
         let active_pairs: Vec<_> = cfg
             .pairs
@@ -458,17 +596,14 @@ impl SyncEngine {
             .collect();
 
         self.logger.info(format!(
-            "开始镜像同步 [{}]：共 {} 个活跃目录任务",
+            "开始同步 [{}]：共 {} 个活跃任务（办公文档白名单：{}）",
             reason,
-            active_pairs.len()
+            active_pairs.len(),
+            if cfg.office_whitelist_enabled { "开启" } else { "关闭" }
         ));
 
         for pair in &active_pairs {
-            let matcher = IgnoreMatcher::new(
-                &cfg.ignore_patterns,
-                excluded_top.clone(),
-                cfg.max_file_size_mb,
-            );
+            let matcher = Self::build_matcher(&cfg, excluded_top.clone(), cfg.max_file_size_mb);
             let force_delete = self
                 .approved_delete_pairs
                 .lock()
@@ -510,6 +645,7 @@ impl SyncEngine {
                         pair,
                         gdrive_local_root: &gdrive_root,
                         ignore: &matcher,
+                        baseline_store: &self.baseline_store,
                         delete_policy: &cfg.delete_policy,
                         bulk_delete_guard_enabled: cfg.bulk_delete_guard_enabled,
                         bulk_delete_threshold: cfg.bulk_delete_threshold,
@@ -528,6 +664,7 @@ impl SyncEngine {
                         api_config: &cfg.google_api,
                         proxy_url: &cfg.proxy_url,
                         ignore: &matcher,
+                        baseline_store: &self.baseline_store,
                         delete_policy: &cfg.delete_policy,
                         bulk_delete_guard_enabled: cfg.bulk_delete_guard_enabled,
                         bulk_delete_threshold: cfg.bulk_delete_threshold,
@@ -543,27 +680,20 @@ impl SyncEngine {
             };
 
             match outcome {
-                Ok(PairSyncOutcome::Completed(res)) => {
+                Ok(res) => {
                     total_added += res.added;
                     total_updated += res.updated;
                     total_deleted += res.deleted;
+                    total_pulled += res.pulled;
+                    total_archived += res.archived;
+                    total_protected += res.protected;
                     total_folder_changes += res.folders_created + res.folders_deleted;
                     total_pullback += res.pullback_count;
                     tracked_files += res.tracked_files;
                     tracked_folders += res.tracked_folders;
-                }
-                Ok(PairSyncOutcome::NeedsDeleteConfirm(warning)) => {
-                    {
-                        let mut g = self.state.write().unwrap();
-                        g.status = SyncStatusCode::AwaitingDeleteConfirm;
-                        g.status_message = format!(
-                            "防误删保护：任务「{}」将同步删除 {} 个文件，请确认",
-                            warning.pair_name, warning.delete_count
-                        );
-                        g.pending_delete = Some(warning);
+                    if first_pending_delete.is_none() && res.pending_delete.is_some() {
+                        first_pending_delete = res.pending_delete;
                     }
-                    self.emit_snapshot();
-                    return false;
                 }
                 Err(err_msg) => {
                     self.logger.error(format!("任务「{}」同步失败：{}", pair.name, err_msg));
@@ -590,30 +720,49 @@ impl SyncEngine {
         }
 
         let duration_ms = started.elapsed().as_millis() as u64;
-        let total_changes =
-            total_added + total_updated + total_deleted + total_folder_changes + total_pullback;
-        let summary = if total_changes == 0 {
-            format!("已是最新（共 {} 个文件，{} 个目录）", tracked_files, tracked_folders)
-        } else if total_pullback > 0 {
-            format!(
-                "新增 {}，更新 {}，删除 {}，目录变更 {}，AI回传 {}",
-                total_added, total_updated, total_deleted, total_folder_changes, total_pullback
-            )
+        let total_changes = total_added
+            + total_updated
+            + total_deleted
+            + total_pulled
+            + total_archived
+            + total_folder_changes
+            + total_pullback;
+
+        let mut parts = Vec::new();
+        if total_added > 0 {
+            parts.push(format!("新增 {}", total_added));
+        }
+        if total_updated > 0 {
+            parts.push(format!("更新 {}", total_updated));
+        }
+        if total_archived > 0 {
+            parts.push(format!("按日期归档 {}", total_archived));
+        }
+        if total_pulled > 0 {
+            parts.push(format!("双向拉回 {}", total_pulled));
+        }
+        if total_deleted > 0 {
+            parts.push(format!("删除 {}", total_deleted));
+        }
+        if total_folder_changes > 0 {
+            parts.push(format!("目录变更 {}", total_folder_changes));
+        }
+        if total_pullback > 0 {
+            parts.push(format!("AI回传 {}", total_pullback));
+        }
+        if total_protected > 0 {
+            parts.push(format!("防旧盖新保护 {}", total_protected));
+        }
+
+        let summary = if total_changes == 0 && total_protected == 0 {
+            format!("已是最新（共 {} 个办公文档，{} 个目录）", tracked_files, tracked_folders)
         } else {
-            format!(
-                "新增 {}，更新 {}，删除 {}，目录变更 {}",
-                total_added, total_updated, total_deleted, total_folder_changes
-            )
+            parts.join("，")
         };
 
+        let has_pending = first_pending_delete.is_some();
         {
             let mut g = self.state.write().unwrap();
-            g.status = SyncStatusCode::Idle;
-            g.status_message = if net.low_data_mode && cfg.sync_in_low_data_mode {
-                format!("已同步（低数据模式下保持同步）· {}", summary)
-            } else {
-                format!("已同步 · {}", summary)
-            };
             g.stats = SyncStats {
                 tracked_files,
                 tracked_folders,
@@ -623,15 +772,30 @@ impl SyncEngine {
             };
             g.progress = SyncProgress {
                 percent: 100,
-                added_count: total_added,
-                updated_count: total_updated,
+                added_count: total_added + total_archived,
+                updated_count: total_updated + total_pulled,
                 deleted_count: total_deleted,
                 ..Default::default()
             };
+            if let Some(warning) = first_pending_delete {
+                g.status = SyncStatusCode::AwaitingDeleteConfirm;
+                g.status_message = format!(
+                    "其余文件已同步；任务「{}」有 {} 个历史文件待确认删除",
+                    warning.pair_name, warning.delete_count
+                );
+                g.pending_delete = Some(warning);
+            } else {
+                g.status = SyncStatusCode::Idle;
+                g.status_message = if net.low_data_mode && cfg.sync_in_low_data_mode {
+                    format!("已同步（低数据模式下保持同步）· {}", summary)
+                } else {
+                    format!("已同步 · {}", summary)
+                };
+            }
         }
         self.logger
             .info(format!("同步完成 ({}ms)：{}", duration_ms, summary));
         self.emit_snapshot();
-        true
+        !has_pending
     }
 }

@@ -71,12 +71,41 @@
   const ACTION_LABELS = {
     added: "+ 新增",
     updated: "↻ 更新",
+    archived: "📅 日期归档",
+    pulled: "↙ 拉回本机",
+    conflict: "⚠ 冲突副本",
+    protected: "🛡 已保护",
     deleted: "− 删除",
     folder_created: "+ 目录",
     folder_deleted: "− 目录",
     pullback: "↙ AI回传",
     error: "! 错误",
   };
+
+  const PAIR_MODE_LABELS = {
+    safe_mirror: "安全镜像",
+    bidirectional: "双向同步",
+    date_archive: "按日期归档",
+  };
+
+  const PAIR_MODE_HINTS = {
+    safe_mirror:
+      "多端三方快照：只删本机见过且真删的文件；其他电脑新写的文件自动保留不删，云端新版不被旧版覆盖。",
+    bidirectional:
+      "家庭台式机 ↔ 笔记本无缝协同：自动把云端新增与新版拉回本机；两边同时改自动保留冲突副本。",
+    date_archive:
+      "专为 WPS 云文档缓存设计：只增不删，按文件日期 YYYY-MM-DD/ 归档备份，绝不触发删除弹窗。",
+  };
+
+  const DEFAULT_ALLOWED_EXTENSIONS = [
+    "doc", "docx", "wps", "wpt", "rtf", "odt", "dot", "dotx",
+    "xls", "xlsx", "xlsm", "xlsb", "et", "ett", "csv", "tsv", "ods",
+    "ppt", "pptx", "dps", "dpt", "pps", "ppsx", "odp",
+    "pdf", "ceb", "cebx", "ofd",
+    "vsd", "vsdx", "vss", "vssx", "vst", "vstx", "vdx", "xmind", "mmap", "pos", "drawio",
+    "txt", "md", "markdown",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "heic", "heif", "ico",
+  ];
 
   function showToast(msg, isError = false) {
     const el = $("saveToast");
@@ -89,34 +118,47 @@
 
   function formatTargetPath(pair) {
     if (!config) return pair.gdriveSubfolder;
+    const suffix = pair.syncMode === "date_archive" ? " / YYYY-MM-DD" : "";
     if (config.gdriveMode === "google_api") {
       const acct = config.googleApi?.accountEmail ? ` (${config.googleApi.accountEmail})` : "";
-      return `Google Drive${acct} / ${pair.gdriveSubfolder}`;
+      return `Google Drive${acct} / ${pair.gdriveSubfolder}${suffix}`;
     }
     if (!config.gdriveLocalRoot) {
-      return `<未选根目录> / ${pair.gdriveSubfolder}`;
+      return `<未选根目录> / ${pair.gdriveSubfolder}${suffix}`;
     }
     const sep = config.gdriveLocalRoot.includes("\\") ? "\\" : "/";
     const root = config.gdriveLocalRoot.replace(/[\\/]+$/, "");
     const sub = pair.gdriveSubfolder.replace(/\\/g, "/").split("/").filter(Boolean).join(sep);
-    return `${root}${sep}${sub}`;
+    return `${root}${sep}${sub}${suffix}`;
   }
 
   function renderMappingsOverview() {
     const container = $("mappingList");
+    const badge = $("overviewModeBadge");
+    if (badge && config) {
+      badge.textContent = config.officeWhitelistEnabled
+        ? "多端防误删 · 仅办公文档"
+        : "多端防误删 · 全部文件";
+    }
     if (!config || !config.pairs || config.pairs.length === 0) {
       container.innerHTML = '<div class="empty-state">尚未配置同步任务</div>';
       return;
     }
     container.innerHTML = "";
     for (const pair of config.pairs) {
+      const mode = pair.syncMode || "safe_mirror";
       const item = document.createElement("div");
       item.className = "mapping-item";
 
       const head = document.createElement("div");
       head.className = "mapping-item-head";
-      const title = document.createElement("span");
-      title.textContent = `${pair.name}${pair.enabled ? "" : "（已停用）"}`;
+      const titleWrap = document.createElement("span");
+      titleWrap.textContent = `${pair.name}${pair.enabled ? "" : "（已停用）"}`;
+      const modePill = document.createElement("span");
+      modePill.className = `mode-badge mode-${mode}`;
+      modePill.textContent = PAIR_MODE_LABELS[mode] || mode;
+      titleWrap.appendChild(modePill);
+
       const openBtn = document.createElement("button");
       openBtn.className = "btn btn-ghost btn-xs";
       openBtn.textContent = "打开本地目录";
@@ -124,11 +166,11 @@
       openBtn.addEventListener("click", () => {
         if (pair.localWpsDir) void invoke("open_path", { path: pair.localWpsDir });
       });
-      head.append(title, openBtn);
+      head.append(titleWrap, openBtn);
 
       const line1 = document.createElement("div");
       line1.className = "mapping-line";
-      line1.innerHTML = `<span class="mapping-tag">本机 WPS</span>`;
+      line1.innerHTML = `<span class="mapping-tag">${mode === "date_archive" ? "WPS 缓存" : "本机 WPS"}</span>`;
       const p1 = document.createElement("span");
       p1.className = "mapping-path";
       p1.textContent = pair.localWpsDir || "未设置";
@@ -155,13 +197,13 @@
     // Onboarding banner
     $("onboardingBanner").classList.toggle("hidden", state.status !== "unconfigured");
 
-    // Bulk Delete Guard banner
+    // Non-blocking Bulk Delete Guard banner
     const dgBanner = $("deleteGuardBanner");
     if (state.pendingDelete) {
       const pd = state.pendingDelete;
       dgBanner.classList.remove("hidden");
-      $("deleteGuardTitle").textContent = `防误删保护：任务「${pd.pairName}」将删除 ${pd.deleteCount} 个文件`;
-      $("deleteGuardDesc").textContent = `检测到 Google Drive 中有 ${pd.deleteCount} / ${pd.totalRemoteFiles} 个文件在本机已消失。请确认是否为正常删除：`;
+      $("deleteGuardTitle").textContent = `防误删保护：任务「${pd.pairName}」有 ${pd.deleteCount} 个历史文件待确认`;
+      $("deleteGuardDesc").textContent = `其余新增与修改已完成同步（不阻塞）。以下 ${pd.deleteCount} / ${pd.totalRemoteFiles} 个本机曾同步过的文件已从本机消失，请选择处置方式：`;
       $("deleteGuardSamples").textContent =
         pd.samplePaths.join("\n") + (pd.deleteCount > pd.samplePaths.length ? "\n..." : "");
     } else {
@@ -308,17 +350,46 @@
       }
       header.append(nameInput, rightControls);
 
+      const currentMode = pair.syncMode || "safe_mirror";
+
+      // Sync mode selector for this pair
+      const gMode = document.createElement("div");
+      gMode.className = "form-group";
+      const lMode = document.createElement("label");
+      lMode.textContent = "同步模式";
+      const selMode = document.createElement("select");
+      selMode.innerHTML = `
+        <option value="safe_mirror">安全镜像（多端防误删 · 只删本机亲手删过的文件）</option>
+        <option value="bidirectional">双向智能同步（台式机 ↔ 笔记本自动拉回新版 · 冲突留副本）</option>
+        <option value="date_archive">按日期归档（专为 WPS 云文档缓存 · 只增不删按 YYYY-MM-DD/ 存储）</option>
+      `;
+      selMode.value = currentMode;
+      const modeHint = document.createElement("div");
+      modeHint.className = "field-hint";
+      modeHint.textContent = PAIR_MODE_HINTS[currentMode] || "";
+      selMode.addEventListener("change", (e) => {
+        draftPairs[idx].syncMode = e.target.value;
+        if (e.target.value === "date_archive" && draftPairs[idx].gdriveSubfolder === "WPS Docs") {
+          draftPairs[idx].gdriveSubfolder = "WPS 云文档缓存";
+        }
+        renderPairsEditor();
+      });
+      gMode.append(lMode, selMode, modeHint);
+
       // Local WPS dir input
       const g1 = document.createElement("div");
       g1.className = "form-group";
       const l1 = document.createElement("label");
-      l1.textContent = "本机 WPS 同步文件夹";
+      l1.textContent = currentMode === "date_archive" ? "本机 WPS 云文档缓存目录" : "本机 WPS 同步 / 本地文档文件夹";
       const row1 = document.createElement("div");
       row1.className = "input-with-btn";
       const inp1 = document.createElement("input");
       inp1.type = "text";
       inp1.value = pair.localWpsDir;
-      inp1.placeholder = "例如：/Users/xxx/WPS云文档 或 C:\\Users\\xxx\\WPS云文档";
+      inp1.placeholder =
+        currentMode === "date_archive"
+          ? "macOS: ~/Library/Containers/.../WPS Cloud Files | Win: %APPDATA%\\kingsoft\\office6\\cloudfiles"
+          : "例如：/Users/xxx/WPS云文档 或 C:\\Users\\xxx\\WPS云文档";
       inp1.addEventListener("input", (e) => {
         draftPairs[idx].localWpsDir = e.target.value;
       });
@@ -326,7 +397,9 @@
       pickBtn.className = "btn btn-secondary btn-xs";
       pickBtn.textContent = "选择";
       pickBtn.addEventListener("click", async () => {
-        const picked = await invoke("pick_directory", { title: "选择本机 WPS 云文档同步目录" });
+        const picked = await invoke("pick_directory", {
+          title: currentMode === "date_archive" ? "选择本机 WPS 云文档缓存目录" : "选择本机 WPS 同步目录",
+        });
         if (picked) {
           draftPairs[idx].localWpsDir = picked;
           inp1.value = picked;
@@ -337,10 +410,14 @@
       autoBtn.textContent = "自动检测";
       autoBtn.addEventListener("click", async () => {
         const res = await invoke("detect_paths");
-        if (res.wpsCandidates.length > 0) {
-          draftPairs[idx].localWpsDir = res.wpsCandidates[0];
-          inp1.value = res.wpsCandidates[0];
-          showToast(`已检测到 WPS 目录：${res.wpsCandidates[0]}`);
+        const candidates =
+          currentMode === "date_archive"
+            ? [...(res.wpsCacheCandidates || []), ...(res.wpsCandidates || [])]
+            : [...(res.wpsCandidates || []), ...(res.wpsCacheCandidates || [])];
+        if (candidates.length > 0) {
+          draftPairs[idx].localWpsDir = candidates[0];
+          inp1.value = candidates[0];
+          showToast(`已检测到目录：${candidates[0]}`);
         } else {
           showToast("未检测到常见 WPS 目录，请手动选择", true);
         }
@@ -352,17 +429,36 @@
       const g2 = document.createElement("div");
       g2.className = "form-group";
       const l2 = document.createElement("label");
-      l2.textContent = "Google Drive 目标子文件夹（默认 WPS Docs）";
+      l2.textContent =
+        currentMode === "date_archive"
+          ? "Google Drive 归档子文件夹（下方自动按 YYYY-MM-DD/ 分日存储）"
+          : "Google Drive 目标子文件夹（默认 WPS Docs）";
       const inp2 = document.createElement("input");
       inp2.type = "text";
       inp2.value = pair.gdriveSubfolder;
-      inp2.placeholder = "WPS Docs";
+      inp2.placeholder = currentMode === "date_archive" ? "WPS 云文档缓存" : "WPS Docs";
       inp2.addEventListener("input", (e) => {
         draftPairs[idx].gdriveSubfolder = e.target.value;
       });
       g2.append(l2, inp2);
 
-      box.append(header, g1, g2);
+      // Flatten option for DateArchive mode
+      if (currentMode === "date_archive") {
+        const flatRow = document.createElement("label");
+        flatRow.className = "pair-checkbox-row";
+        const flatChk = document.createElement("input");
+        flatChk.type = "checkbox";
+        flatChk.checked = pair.flattenDateArchive !== false;
+        flatChk.addEventListener("change", (e) => {
+          draftPairs[idx].flattenDateArchive = e.target.checked;
+        });
+        const flatTxt = document.createElement("span");
+        flatTxt.textContent = "自动拍平 WPS 杂乱缓存哈希子目录（直接存为 YYYY-MM-DD/文件名，同名自动防冲突）";
+        flatRow.append(flatChk, flatTxt);
+        g2.appendChild(flatRow);
+      }
+
+      box.append(header, gMode, g1, g2);
       container.appendChild(box);
     });
   }
@@ -387,7 +483,11 @@
     $("selectTheme").value = cfg.theme || "system";
     $("selectNotifyMode").value = cfg.notifyMode || "errors_and_warnings";
 
-    draftPairs = (cfg.pairs || []).map((p) => ({ ...p }));
+    draftPairs = (cfg.pairs || []).map((p) => ({
+      syncMode: "safe_mirror",
+      flattenDateArchive: true,
+      ...p,
+    }));
     renderPairsEditor();
     renderMappingsOverview();
 
@@ -402,6 +502,11 @@
       : "未连接 Google Drive 账号";
     $("btnDisconnectGoogle").classList.toggle("hidden", !connected);
     updateModePanels(cfg.gdriveMode || "local_folder");
+
+    const whitelistOn = cfg.officeWhitelistEnabled !== false;
+    $("toggleOfficeWhitelist").checked = whitelistOn;
+    $("officeWhitelistRow").classList.toggle("hidden", !whitelistOn);
+    $("inputAllowedExtensions").value = (cfg.allowedExtensions || DEFAULT_ALLOWED_EXTENSIONS).join(", ");
 
     $("selectDeletePolicy").value = cfg.deletePolicy || "trash";
     $("inputMaxFileSizeMb").value = String(cfg.maxFileSizeMb ?? 0);
@@ -425,6 +530,11 @@
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const allowedExts = $("inputAllowedExtensions")
+      .value.split(/[\s,;，；]+/)
+      .map((s) => s.trim().replace(/^\./, "").toLowerCase())
+      .filter(Boolean);
+
     return {
       ...config,
       syncEnabled: $("toggleSyncEnabled").checked,
@@ -439,14 +549,20 @@
         id: p.id || `pair_${Date.now()}_${idx}`,
         name: p.name.trim() || `同步任务 ${idx + 1}`,
         localWpsDir: p.localWpsDir.trim(),
-        gdriveSubfolder: p.gdriveSubfolder.trim() || "WPS Docs",
+        gdriveSubfolder:
+          p.gdriveSubfolder.trim() ||
+          (p.syncMode === "date_archive" ? "WPS 云文档缓存" : "WPS Docs"),
         enabled: Boolean(p.enabled),
+        syncMode: p.syncMode || "safe_mirror",
+        flattenDateArchive: p.flattenDateArchive !== false,
       })),
       googleApi: {
         ...(config.googleApi || { clientId: "", clientSecret: "", refreshToken: "", accountEmail: "" }),
         clientId: $("inputClientId").value.trim(),
         clientSecret: $("inputClientSecret").value.trim(),
       },
+      officeWhitelistEnabled: $("toggleOfficeWhitelist").checked,
+      allowedExtensions: allowedExts.length > 0 ? allowedExts : DEFAULT_ALLOWED_EXTENSIONS,
       ignorePatterns: ignoreLines,
       maxFileSizeMb: Math.max(0, parseInt($("inputMaxFileSizeMb").value || "0", 10) || 0),
       deletePolicy: $("selectDeletePolicy").value,
@@ -539,10 +655,35 @@
   $("btnQuickAutoSetup").addEventListener("click", async () => {
     const res = await invoke("detect_paths");
     let changed = false;
-    if (res.wpsCandidates.length > 0 && draftPairs[0]) {
-      draftPairs[0].localWpsDir = res.wpsCandidates[0];
+    const syncDirs = res.wpsCandidates || [];
+    const cacheDirs = res.wpsCacheCandidates || [];
+
+    if (syncDirs.length > 0 && draftPairs[0]) {
+      draftPairs[0].localWpsDir = syncDirs[0];
+      draftPairs[0].syncMode = "safe_mirror";
+      changed = true;
+    } else if (cacheDirs.length > 0 && draftPairs[0]) {
+      draftPairs[0].name = "WPS 云文档缓存（按日期归档）";
+      draftPairs[0].localWpsDir = cacheDirs[0];
+      draftPairs[0].gdriveSubfolder = "WPS 云文档缓存";
+      draftPairs[0].syncMode = "date_archive";
+      draftPairs[0].flattenDateArchive = true;
       changed = true;
     }
+
+    if (syncDirs.length > 0 && cacheDirs.length > 0 && !draftPairs.some((p) => p.syncMode === "date_archive")) {
+      draftPairs.push({
+        id: `cache_${Date.now()}`,
+        name: "WPS 云文档缓存（按日期归档）",
+        localWpsDir: cacheDirs[0],
+        gdriveSubfolder: "WPS 云文档缓存",
+        enabled: true,
+        syncMode: "date_archive",
+        flattenDateArchive: true,
+      });
+      changed = true;
+    }
+
     if (res.gdriveCandidates.length > 0) {
       $("inputGdriveLocalRoot").value = res.gdriveCandidates[0];
       changed = true;
@@ -556,12 +697,22 @@
     }
   });
 
+  $("btnSkipDelete").addEventListener("click", () => void invoke("skip_pending_delete"));
+  $("btnPullDelete").addEventListener("click", async () => {
+    if (state?.pendingDelete?.pairId) {
+      try {
+        const n = await invoke("pull_pending_delete", { pairId: state.pendingDelete.pairId });
+        showToast(`已从 Google Drive 拉回 ${n} 个文件到本机`);
+      } catch (err) {
+        showToast(`拉回失败：${err}`, true);
+      }
+    }
+  });
   $("btnApproveDelete").addEventListener("click", async () => {
     if (state?.pendingDelete?.pairId) {
       await invoke("approve_pending_delete", { pairId: state.pendingDelete.pairId });
     }
   });
-  $("btnCancelDelete").addEventListener("click", () => void invoke("cancel_pending_delete"));
 
   // Immediate save for top switches & appearance
   for (const id of [
@@ -575,6 +726,14 @@
     $(id).addEventListener("change", () => void saveCurrentForm("开关状态已更新"));
   }
 
+  $("toggleOfficeWhitelist").addEventListener("change", (e) => {
+    $("officeWhitelistRow").classList.toggle("hidden", !e.target.checked);
+  });
+  $("btnResetExtensions").addEventListener("click", () => {
+    $("inputAllowedExtensions").value = DEFAULT_ALLOWED_EXTENSIONS.join(", ");
+    showToast("已恢复默认办公文档后缀列表（点击底部保存生效）");
+  });
+
   $("toggleBulkGuard").addEventListener("change", (e) => {
     $("bulkGuardThresholds").classList.toggle("hidden", !e.target.checked);
   });
@@ -584,6 +743,26 @@
 
   $("btnRefreshNet").addEventListener("click", () => void invoke("refresh_network"));
 
+  $("btnAddCachePair").addEventListener("click", async () => {
+    const res = await invoke("detect_paths");
+    const detected = (res.wpsCacheCandidates || [])[0] || "";
+    draftPairs.push({
+      id: `cache_${Date.now()}`,
+      name: "WPS 云文档缓存（按日期归档）",
+      localWpsDir: detected,
+      gdriveSubfolder: "WPS 云文档缓存",
+      enabled: true,
+      syncMode: "date_archive",
+      flattenDateArchive: true,
+    });
+    renderPairsEditor();
+    if (detected) {
+      showToast(`已添加缓存归档任务并自动识别目录：${detected}`);
+    } else {
+      showToast("已添加缓存归档任务，请选择本机 WPS 云文档缓存目录");
+    }
+  });
+
   $("btnAddPair").addEventListener("click", () => {
     const idx = draftPairs.length + 1;
     draftPairs.push({
@@ -592,6 +771,8 @@
       localWpsDir: "",
       gdriveSubfolder: `WPS Docs/目录${idx}`,
       enabled: true,
+      syncMode: "safe_mirror",
+      flattenDateArchive: true,
     });
     renderPairsEditor();
   });

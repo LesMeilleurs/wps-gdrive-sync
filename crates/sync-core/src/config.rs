@@ -1,12 +1,37 @@
 use crate::types::{
-    AppConfig, DeletePolicy, FolderPair, GDriveMode, GoogleApiConfig, NotifyMode, ThemeMode,
+    AppConfig, DeletePolicy, FolderPair, GDriveMode, GoogleApiConfig, NotifyMode, PairSyncMode,
+    ThemeMode,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 pub const DEFAULT_SUBFOLDER: &str = "WPS Docs";
+pub const DEFAULT_CACHE_SUBFOLDER: &str = "WPS 云文档缓存";
 pub const DEFAULT_AI_PULLBACK: &str = "_AI润色回传";
+
+pub fn default_allowed_extensions() -> Vec<String> {
+    vec![
+        // Word / 文字
+        "doc", "docx", "wps", "wpt", "rtf", "odt", "dot", "dotx",
+        // Excel / 表格
+        "xls", "xlsx", "xlsm", "xlsb", "et", "ett", "csv", "tsv", "ods",
+        // PPT / 演示
+        "ppt", "pptx", "dps", "dpt", "pps", "ppsx", "odp",
+        // PDF / 电子公文（含 CEB / OFD）
+        "pdf", "ceb", "cebx", "ofd",
+        // Visio / 流程图 / 思维导图
+        "vsd", "vsdx", "vss", "vssx", "vst", "vstx", "vdx", "xmind", "mmap", "pos", "drawio",
+        // 纯文本 / Markdown
+        "txt", "md", "markdown",
+        // 图片
+        "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "heic", "heif", "ico",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
 
 pub fn default_ignore_patterns() -> Vec<String> {
     vec![
@@ -19,6 +44,11 @@ pub fn default_ignore_patterns() -> Vec<String> {
         "*.part",
         "*.crdownload",
         "*.lock",
+        "*.db",
+        "*.db-wal",
+        "*.db-shm",
+        "*.sqlite*",
+        "*.log",
         ".DS_Store",
         "Thumbs.db",
         "desktop.ini",
@@ -57,6 +87,20 @@ pub fn normalize_single_folder_name(input: &str, fallback: &str) -> String {
     }
 }
 
+pub fn normalize_extensions(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        for part in item.split([',', ';', ' ', '\t', '\n', '\r']) {
+            let ext = part.trim().trim_start_matches('.').to_ascii_lowercase();
+            if !ext.is_empty() && seen.insert(ext.clone()) {
+                out.push(ext);
+            }
+        }
+    }
+    out
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -70,12 +114,16 @@ impl Default for AppConfig {
             gdrive_local_root: String::new(),
             pairs: vec![FolderPair {
                 id: "default".to_string(),
-                name: "默认 WPS 文档".to_string(),
+                name: "WPS 同步目录 / 本地文档".to_string(),
                 local_wps_dir: String::new(),
                 gdrive_subfolder: DEFAULT_SUBFOLDER.to_string(),
                 enabled: true,
+                sync_mode: PairSyncMode::SafeMirror,
+                flatten_date_archive: true,
             }],
             google_api: GoogleApiConfig::default(),
+            office_whitelist_enabled: true, // 默认开启：仅同步办公文档与图片，过滤缓存杂项
+            allowed_extensions: default_allowed_extensions(),
             ignore_patterns: default_ignore_patterns(),
             max_file_size_mb: 0,
             delete_policy: DeletePolicy::Trash,
@@ -108,10 +156,12 @@ pub fn sanitize_config(mut cfg: AppConfig) -> AppConfig {
     if cfg.pairs.is_empty() {
         cfg.pairs.push(FolderPair {
             id: "default".to_string(),
-            name: "默认 WPS 文档".to_string(),
+            name: "WPS 同步目录 / 本地文档".to_string(),
             local_wps_dir: String::new(),
             gdrive_subfolder: DEFAULT_SUBFOLDER.to_string(),
             enabled: true,
+            sync_mode: PairSyncMode::SafeMirror,
+            flatten_date_archive: true,
         });
     } else {
         for (i, pair) in cfg.pairs.iter_mut().enumerate() {
@@ -124,6 +174,11 @@ pub fn sanitize_config(mut cfg: AppConfig) -> AppConfig {
             pair.local_wps_dir = pair.local_wps_dir.trim().to_string();
             pair.gdrive_subfolder = normalize_subfolder(&pair.gdrive_subfolder);
         }
+    }
+
+    cfg.allowed_extensions = normalize_extensions(cfg.allowed_extensions);
+    if cfg.allowed_extensions.is_empty() {
+        cfg.allowed_extensions = default_allowed_extensions();
     }
 
     cfg.ignore_patterns = cfg
@@ -167,6 +222,13 @@ impl ConfigStore {
 
     pub fn config_path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn config_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     pub fn get(&self) -> AppConfig {
