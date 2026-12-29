@@ -1,0 +1,168 @@
+name: Build & Release macOS and Windows (x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Build and run tests
+        run: |
+          npm run build
+          npm test
+
+  build-mac:
+    name: Build macOS (arm64 + x64)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile universal macOS Low Data Mode helper
+        run: |
+          clang -fobjc-arc -arch arm64 -arch x86_64 \
+            -framework Foundation -framework Network \
+            build/macos/check_low_data.m \
+            -o build/macos/check_low_data
+          chmod +x build/macos/check_low_data
+          ./build/macos/check_low_data
+
+      - name: Package macOS DMG and ZIP
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:mac
+
+      - name: List macOS artifacts
+        run: ls -lh release/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: |
+            release/*.dmg
+            release/*.zip
+          if-no-files-found: error
+
+  build-win:
+    name: Build Windows 11 (x64)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Package Windows x64 Setup and Portable
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run dist:win
+
+      - name: List Windows artifacts
+        shell: bash
+        run: ls -lh release/
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            release/*.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-mac, build-win]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-artifacts
+          path: artifacts/mac
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-artifacts
+          path: artifacts/win
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p release-files
+          cp artifacts/mac/* release-files/
+          cp artifacts/win/* release-files/
+          ls -lh release-files/
+
+          cat << EOF > release-notes.md
+          ## WPS Drive Sync ${TAG_NAME}
+
+          跨平台桌面端托盘同步程序（**macOS** + **Windows 11 x64**），实现本机 WPS 云文档同步目录与 Google Drive 的**真镜像实时同步**。
+
+          ### 主要特性
+          - **图形化界面 + 托盘图标**：点击状态栏/托盘图标即可查看实时同步进度、文件增改删详情和统计信息。
+          - **真镜像同步**：本机 WPS 目录新增、修改、删除的文件与文件夹，均按完全一致的目录结构实时同步到 Google Drive（默认位于 \`WPS Docs\` 子文件夹，可在设置中随时自定义）。
+          - **低数据模式手动控制**：支持原生检测 macOS「低数据模式 / 个人热点」与 Windows 11「按流量计费的连接」，内置手动开关（**默认开启**：低数据模式下仍保持同步）。
+          - **开机自启动与日志查看**：内置开机后台托盘自启开关，以及可视化实时同步日志查看器（支持筛选、搜索与快速定位 \`sync.log\`）。
+          - **双模式对接 Google Drive**：支持「Google Drive 桌面端目录（零配置自动检测）」及「Google Drive v3 API 云端直连（内置 OAuth 2.0 授权）」。
+
+          ### 下载说明
+          - **macOS (Apple Silicon M1/M2/M3/M4)**：\`WPS-Drive-Sync-*-macOS-arm64.dmg\`
+          - **macOS (Intel)**：\`WPS-Drive-Sync-*-macOS-x64.dmg\`
+          - **Windows 11 (x64 安装包)**：\`WPS-Drive-Sync-*-Windows-x64-Setup.exe\`
+          - **Windows 11 (x64 免安装绿色版)**：\`WPS-Drive-Sync-*-Windows-x64-Portable.exe\`
+
+          > **macOS 首次打开提示**：由于开源版本未使用付费 Apple Developer 证书签名，拖入「应用程序」后如提示“无法验证开发者”，请在终端运行 \`xattr -cr "/Applications/WPS Drive Sync.app"\` 或在「系统设置 → 隐私与安全性」中点击“仍要打开”。
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-files/* --clobber
+          else
+            gh release create "$TAG_NAME" release-files/* \
+              --title "WPS Drive Sync $TAG_NAME" \
+              --notes-file release-notes.md
+          fi
