@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "sync-core"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5297,7 +5297,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wps-drive-sync"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",

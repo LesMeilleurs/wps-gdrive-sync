@@ -81,17 +81,25 @@ jobs:
           VERSION=$(node -p "require('./package.json').version")
           mkdir -p dist-release
 
-          ARM_DMG=$(ls target/aarch64-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)
-          X64_DMG=$(ls target/x86_64-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)
-          cp "$ARM_DMG" "dist-release/WPS-Drive-Sync-${VERSION}-macOS-arm64.dmg"
-          cp "$X64_DMG" "dist-release/WPS-Drive-Sync-${VERSION}-macOS-x64.dmg"
+          for ARCH in aarch64:arm64 x86_64:x64; do
+            TRIPLE="${ARCH%%:*}-apple-darwin"; NAME="${ARCH##*:}"
+            APP="target/${TRIPLE}/release/bundle/macos/WPS Drive Sync.app"
+            # Ad-hoc sign nested helper first, then seal the whole bundle
+            find "$APP/Contents/Resources" -type f -perm +111 -exec codesign --force --sign - --timestamp=none {} \;
+            codesign --force --deep --sign - --timestamp=none "$APP"
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            xattr -cr "$APP"
 
-          ditto -c -k --sequesterRsrc --keepParent \
-            "target/aarch64-apple-darwin/release/bundle/macos/WPS Drive Sync.app" \
-            "dist-release/WPS-Drive-Sync-${VERSION}-macOS-arm64.zip"
-          ditto -c -k --sequesterRsrc --keepParent \
-            "target/x86_64-apple-darwin/release/bundle/macos/WPS Drive Sync.app" \
-            "dist-release/WPS-Drive-Sync-${VERSION}-macOS-x64.zip"
+            ditto -c -k --sequesterRsrc --keepParent "$APP" \
+              "dist-release/WPS-Drive-Sync-${VERSION}-macOS-${NAME}.zip"
+
+            STAGE=$(mktemp -d)
+            cp -R "$APP" "$STAGE/"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "WPS Drive Sync" -srcfolder "$STAGE" -ov -format UDZO \
+              "dist-release/WPS-Drive-Sync-${VERSION}-macOS-${NAME}.dmg"
+            rm -rf "$STAGE"
+          done
 
           ls -lh dist-release/
 
