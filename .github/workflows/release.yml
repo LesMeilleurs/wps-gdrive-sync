@@ -36,7 +36,7 @@ jobs:
   build-mac:
     name: Build macOS (arm64 + x64)
     needs: test
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
