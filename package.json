@@ -1,111 +1,16 @@
 {
   "name": "wps-gdrive-sync",
-  "productName": "WPS Drive Sync",
-  "version": "1.0.0",
-  "description": "Cross-platform macOS & Windows 11 desktop tray app for true real-time folder-mirroring sync between local WPS Cloud Docs and Google Drive.",
-  "main": "dist/main/main.js",
-  "license": "MIT",
-  "author": {
-    "name": "LesMeilleurs"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/LesMeilleurs/wps-gdrive-sync.git"
-  },
+  "version": "2.0.0",
+  "private": true,
+  "description": "Ultra-lightweight Tauri v2 + Rust desktop tray app (macOS & Windows 11) for true real-time folder-mirroring sync between local WPS Cloud Docs and Google Drive.",
   "scripts": {
     "generate-icons": "node scripts/generate-icons.mjs",
-    "build:ts": "tsc -p tsconfig.json",
-    "copy:assets": "node scripts/copy-assets.mjs",
-    "build": "npm run generate-icons && npm run build:ts && npm run copy:assets",
-    "start": "npm run build && electron .",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
-    "dist:mac": "npm run build && electron-builder --mac --arm64 --x64 --publish never",
-    "dist:win": "npm run build && electron-builder --win --x64 --publish never"
-  },
-  "dependencies": {
-    "chokidar": "^3.6.0"
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
-    "electron": "^33.2.1",
-    "electron-builder": "^25.1.8",
-    "png-to-ico": "^2.1.8",
-    "typescript": "^5.7.2"
-  },
-  "build": {
-    "appId": "com.lesmeilleurs.wpsdrivesync",
-    "productName": "WPS Drive Sync",
-    "copyright": "Copyright © 2026 LesMeilleurs",
-    "directories": {
-      "output": "release",
-      "buildResources": "build"
-    },
-    "files": [
-      "dist/main/**/*",
-      "dist/renderer/**/*",
-      "dist/assets/**/*",
-      "package.json"
-    ],
-    "mac": {
-      "category": "public.app-category.productivity",
-      "icon": "build/icon.png",
-      "hardenedRuntime": false,
-      "gatekeeperAssess": false,
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64",
-            "x64"
-          ]
-        },
-        {
-          "target": "zip",
-          "arch": [
-            "arm64",
-            "x64"
-          ]
-        }
-      ],
-      "extraResources": [
-        {
-          "from": "build/macos",
-          "to": "macos",
-          "filter": [
-            "check_low_data"
-          ]
-        }
-      ]
-    },
-    "dmg": {
-      "artifactName": "WPS-Drive-Sync-${version}-macOS-${arch}.${ext}"
-    },
-    "win": {
-      "icon": "build/icon.ico",
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        }
-      ]
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "artifactName": "WPS-Drive-Sync-${version}-Windows-x64-Setup.${ext}"
-    },
-    "portable": {
-      "artifactName": "WPS-Drive-Sync-${version}-Windows-x64-Portable.${ext}"
-    }
+    "@tauri-apps/cli": "^2.9.0",
+    "png-to-ico": "^2.1.8"
   }
 }

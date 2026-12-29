@@ -1,0 +1,753 @@
+(() => {
+  const { invoke } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+
+  let appInfo = null;
+  let config = null;
+  let state = null;
+  let selectedMode = "local_folder";
+  let draftPairs = [];
+  let allLogs = [];
+  let isCompact = false;
+  let latestReleaseUrl = "";
+
+  const $ = (id) => document.getElementById(id);
+
+  function switchTab(tab) {
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.id === `panel-${tab}`);
+    });
+    if (tab === "logs") {
+      void loadLogs();
+    }
+  }
+
+  document.querySelectorAll(".nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  function applyTheme(theme) {
+    if (theme === "light" || theme === "dark") {
+      document.documentElement.setAttribute("data-theme", theme);
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let idx = 0;
+    let val = bytes;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function formatTime(iso) {
+    if (!iso) return "尚未同步";
+    const d = new Date(iso);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  const STATUS_TITLES = {
+    idle: "已同步",
+    scanning: "正在扫描差异",
+    syncing: "正在同步",
+    paused: "同步已暂停",
+    paused_low_data: "低数据模式已暂停",
+    awaiting_delete_confirm: "防误删护栏待确认",
+    offline: "当前离线",
+    unconfigured: "等待配置目录",
+    error: "同步出错",
+  };
+
+  const ACTION_LABELS = {
+    added: "+ 新增",
+    updated: "↻ 更新",
+    deleted: "− 删除",
+    folder_created: "+ 目录",
+    folder_deleted: "− 目录",
+    pullback: "↙ AI回传",
+    error: "! 错误",
+  };
+
+  function showToast(msg, isError = false) {
+    const el = $("saveToast");
+    el.textContent = msg;
+    el.style.color = isError ? "var(--danger)" : "var(--success)";
+    setTimeout(() => {
+      if (el.textContent === msg) el.textContent = "";
+    }, 4500);
+  }
+
+  function formatTargetPath(pair) {
+    if (!config) return pair.gdriveSubfolder;
+    if (config.gdriveMode === "google_api") {
+      const acct = config.googleApi?.accountEmail ? ` (${config.googleApi.accountEmail})` : "";
+      return `Google Drive${acct} / ${pair.gdriveSubfolder}`;
+    }
+    if (!config.gdriveLocalRoot) {
+      return `<未选根目录> / ${pair.gdriveSubfolder}`;
+    }
+    const sep = config.gdriveLocalRoot.includes("\\") ? "\\" : "/";
+    const root = config.gdriveLocalRoot.replace(/[\\/]+$/, "");
+    const sub = pair.gdriveSubfolder.replace(/\\/g, "/").split("/").filter(Boolean).join(sep);
+    return `${root}${sep}${sub}`;
+  }
+
+  function renderMappingsOverview() {
+    const container = $("mappingList");
+    if (!config || !config.pairs || config.pairs.length === 0) {
+      container.innerHTML = '<div class="empty-state">尚未配置同步任务</div>';
+      return;
+    }
+    container.innerHTML = "";
+    for (const pair of config.pairs) {
+      const item = document.createElement("div");
+      item.className = "mapping-item";
+
+      const head = document.createElement("div");
+      head.className = "mapping-item-head";
+      const title = document.createElement("span");
+      title.textContent = `${pair.name}${pair.enabled ? "" : "（已停用）"}`;
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn btn-ghost btn-xs";
+      openBtn.textContent = "打开本地目录";
+      openBtn.disabled = !pair.localWpsDir;
+      openBtn.addEventListener("click", () => {
+        if (pair.localWpsDir) void invoke("open_path", { path: pair.localWpsDir });
+      });
+      head.append(title, openBtn);
+
+      const line1 = document.createElement("div");
+      line1.className = "mapping-line";
+      line1.innerHTML = `<span class="mapping-tag">本机 WPS</span>`;
+      const p1 = document.createElement("span");
+      p1.className = "mapping-path";
+      p1.textContent = pair.localWpsDir || "未设置";
+      p1.title = pair.localWpsDir || "";
+      line1.appendChild(p1);
+
+      const line2 = document.createElement("div");
+      line2.className = "mapping-line";
+      line2.innerHTML = `<span class="mapping-tag tag-green">Google Drive</span>`;
+      const p2 = document.createElement("span");
+      p2.className = "mapping-path";
+      p2.textContent = formatTargetPath(pair);
+      p2.title = p2.textContent;
+      line2.appendChild(p2);
+
+      item.append(head, line1, line2);
+      container.appendChild(item);
+    }
+  }
+
+  function renderState(nextState) {
+    state = nextState;
+
+    // Onboarding banner
+    $("onboardingBanner").classList.toggle("hidden", state.status !== "unconfigured");
+
+    // Bulk Delete Guard banner
+    const dgBanner = $("deleteGuardBanner");
+    if (state.pendingDelete) {
+      const pd = state.pendingDelete;
+      dgBanner.classList.remove("hidden");
+      $("deleteGuardTitle").textContent = `防误删保护：任务「${pd.pairName}」将删除 ${pd.deleteCount} 个文件`;
+      $("deleteGuardDesc").textContent = `检测到 Google Drive 中有 ${pd.deleteCount} / ${pd.totalRemoteFiles} 个文件在本机已消失。请确认是否为正常删除：`;
+      $("deleteGuardSamples").textContent =
+        pd.samplePaths.join("\n") + (pd.deleteCount > pd.samplePaths.length ? "\n..." : "");
+    } else {
+      dgBanner.classList.add("hidden");
+    }
+
+    // Status hero
+    const dot = $("statusDot");
+    dot.className = `status-dot ${state.status}`;
+    $("statusTitle").textContent = STATUS_TITLES[state.status] || state.status;
+    $("statusMessage").textContent = state.statusMessage || "";
+
+    const btnSync = $("btnSyncNow");
+    const busy = state.status === "syncing" || state.status === "scanning";
+    btnSync.disabled = busy;
+    btnSync.textContent = busy ? "同步中..." : "立即同步";
+
+    // Progress bar & speed
+    const p = state.progress;
+    const pct = state.status === "idle" && state.stats.lastSyncAt ? 100 : p.percent || 0;
+    $("progressPct").textContent = `${pct}%`;
+    $("progressFill").style.width = `${pct}%`;
+    $("progressFile").textContent =
+      p.currentFile || (state.status === "idle" ? state.stats.lastSummary : state.statusMessage);
+    $("cntAdded").textContent = String(p.addedCount || 0);
+    $("cntUpdated").textContent = String(p.updatedCount || 0);
+    $("cntDeleted").textContent = String(p.deletedCount || 0);
+
+    if (p.totalOps > 0 || p.totalBytes > 0) {
+      const speedPart = p.speedBytesPerSec > 0 ? ` · ${formatBytes(p.speedBytesPerSec)}/s` : "";
+      const bytesPart =
+        p.totalBytes > 0 ? `${formatBytes(p.bytesTransferred)} / ${formatBytes(p.totalBytes)}` : `${p.completedOps}/${p.totalOps} 项`;
+      $("cntTransfer").textContent = `${bytesPart}${speedPart}`;
+    } else {
+      $("cntTransfer").textContent = "空闲";
+    }
+
+    // Error banner
+    const errEl = $("errorBanner");
+    if (state.lastError) {
+      errEl.textContent = `错误详情：${state.lastError}`;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+
+    // Stats
+    $("statFiles").textContent = String(state.stats.trackedFiles);
+    $("statFolders").textContent = String(state.stats.trackedFolders);
+    $("statLastSync").textContent = formatTime(state.stats.lastSyncAt);
+    const netText = !state.network.online
+      ? "离线"
+      : state.network.lowDataMode
+      ? "低数据 / 计费模式"
+      : "正常网络";
+    $("statNetwork").textContent = netText;
+    $("settingsNetStatus").textContent = `当前网络：${netText}`;
+
+    // Activity feed
+    const list = $("activityList");
+    if (!state.activities || state.activities.length === 0) {
+      list.innerHTML =
+        '<div class="empty-state">暂无同步变更记录。文件新增、修改或删除后会实时显示在这里，点击可快速定位。</div>';
+    } else {
+      list.innerHTML = "";
+      for (const act of state.activities) {
+        const row = document.createElement("div");
+        row.className = `activity-item${act.localFullPath ? " clickable" : ""}`;
+        if (act.localFullPath) {
+          row.title = `点击在系统文件夹中定位：${act.localFullPath}`;
+          row.addEventListener("click", () => {
+            void invoke("reveal_in_folder", { path: act.localFullPath });
+          });
+        }
+
+        const pill = document.createElement("span");
+        pill.className = `act-pill act-${act.action}`;
+        pill.textContent = ACTION_LABELS[act.action] || act.action;
+
+        const pathEl = document.createElement("span");
+        pathEl.className = "act-path";
+        pathEl.textContent = act.relativePath || act.message || "";
+
+        const meta = document.createElement("span");
+        meta.className = "act-meta";
+        const parts = [];
+        if (typeof act.sizeBytes === "number" && act.sizeBytes > 0) {
+          parts.push(formatBytes(act.sizeBytes));
+        }
+        parts.push(formatTime(act.timestamp));
+        meta.textContent = parts.join(" · ");
+
+        row.append(pill, pathEl, meta);
+        list.appendChild(row);
+      }
+    }
+  }
+
+  function renderPairsEditor() {
+    const container = $("pairsEditor");
+    container.innerHTML = "";
+
+    draftPairs.forEach((pair, idx) => {
+      const box = document.createElement("div");
+      box.className = "pair-box";
+
+      const header = document.createElement("div");
+      header.className = "pair-box-header";
+
+      const nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.className = "pair-name-input";
+      nameInput.value = pair.name;
+      nameInput.placeholder = `同步任务 ${idx + 1}`;
+      nameInput.addEventListener("input", (e) => {
+        draftPairs[idx].name = e.target.value;
+      });
+
+      const rightControls = document.createElement("div");
+      rightControls.className = "inline-actions";
+
+      const switchLbl = document.createElement("label");
+      switchLbl.className = "switch";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = pair.enabled;
+      chk.addEventListener("change", (e) => {
+        draftPairs[idx].enabled = e.target.checked;
+      });
+      const slider = document.createElement("span");
+      slider.className = "slider";
+      switchLbl.append(chk, slider);
+      rightControls.appendChild(switchLbl);
+
+      if (draftPairs.length > 1) {
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn btn-ghost btn-xs";
+        delBtn.textContent = "移除";
+        delBtn.addEventListener("click", () => {
+          draftPairs.splice(idx, 1);
+          renderPairsEditor();
+        });
+        rightControls.appendChild(delBtn);
+      }
+      header.append(nameInput, rightControls);
+
+      // Local WPS dir input
+      const g1 = document.createElement("div");
+      g1.className = "form-group";
+      const l1 = document.createElement("label");
+      l1.textContent = "本机 WPS 同步文件夹";
+      const row1 = document.createElement("div");
+      row1.className = "input-with-btn";
+      const inp1 = document.createElement("input");
+      inp1.type = "text";
+      inp1.value = pair.localWpsDir;
+      inp1.placeholder = "例如：/Users/xxx/WPS云文档 或 C:\\Users\\xxx\\WPS云文档";
+      inp1.addEventListener("input", (e) => {
+        draftPairs[idx].localWpsDir = e.target.value;
+      });
+      const pickBtn = document.createElement("button");
+      pickBtn.className = "btn btn-secondary btn-xs";
+      pickBtn.textContent = "选择";
+      pickBtn.addEventListener("click", async () => {
+        const picked = await invoke("pick_directory", { title: "选择本机 WPS 云文档同步目录" });
+        if (picked) {
+          draftPairs[idx].localWpsDir = picked;
+          inp1.value = picked;
+        }
+      });
+      const autoBtn = document.createElement("button");
+      autoBtn.className = "btn btn-ghost btn-xs";
+      autoBtn.textContent = "自动检测";
+      autoBtn.addEventListener("click", async () => {
+        const res = await invoke("detect_paths");
+        if (res.wpsCandidates.length > 0) {
+          draftPairs[idx].localWpsDir = res.wpsCandidates[0];
+          inp1.value = res.wpsCandidates[0];
+          showToast(`已检测到 WPS 目录：${res.wpsCandidates[0]}`);
+        } else {
+          showToast("未检测到常见 WPS 目录，请手动选择", true);
+        }
+      });
+      row1.append(inp1, pickBtn, autoBtn);
+      g1.append(l1, row1);
+
+      // Google Drive subfolder input
+      const g2 = document.createElement("div");
+      g2.className = "form-group";
+      const l2 = document.createElement("label");
+      l2.textContent = "Google Drive 目标子文件夹（默认 WPS Docs）";
+      const inp2 = document.createElement("input");
+      inp2.type = "text";
+      inp2.value = pair.gdriveSubfolder;
+      inp2.placeholder = "WPS Docs";
+      inp2.addEventListener("input", (e) => {
+        draftPairs[idx].gdriveSubfolder = e.target.value;
+      });
+      g2.append(l2, inp2);
+
+      box.append(header, g1, g2);
+      container.appendChild(box);
+    });
+  }
+
+  function updateModePanels(mode) {
+    selectedMode = mode;
+    document.querySelectorAll("#modeSegmented .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === mode);
+    });
+    $("modeLocalPanel").classList.toggle("hidden", mode !== "local_folder");
+    $("modeApiPanel").classList.toggle("hidden", mode !== "google_api");
+  }
+
+  function renderConfig(cfg) {
+    config = cfg;
+    applyTheme(cfg.theme);
+
+    $("toggleSyncEnabled").checked = Boolean(cfg.syncEnabled);
+    $("toggleLowDataSync").checked = Boolean(cfg.syncInLowDataMode);
+    $("toggleLaunchAtLogin").checked = Boolean(cfg.launchAtLogin);
+    $("toggleHideDock").checked = Boolean(cfg.hideDockIcon);
+    $("selectTheme").value = cfg.theme || "system";
+    $("selectNotifyMode").value = cfg.notifyMode || "errors_and_warnings";
+
+    draftPairs = (cfg.pairs || []).map((p) => ({ ...p }));
+    renderPairsEditor();
+    renderMappingsOverview();
+
+    $("inputGdriveLocalRoot").value = cfg.gdriveLocalRoot || "";
+    $("inputClientId").value = cfg.googleApi?.clientId || "";
+    $("inputClientSecret").value = cfg.googleApi?.clientSecret || "";
+    $("inputProxyUrl").value = cfg.proxyUrl || "";
+
+    const connected = Boolean(cfg.googleApi?.refreshToken);
+    $("apiStatusText").textContent = connected
+      ? `已连接 Google Drive：${cfg.googleApi.accountEmail || "已授权"}`
+      : "未连接 Google Drive 账号";
+    $("btnDisconnectGoogle").classList.toggle("hidden", !connected);
+    updateModePanels(cfg.gdriveMode || "local_folder");
+
+    $("selectDeletePolicy").value = cfg.deletePolicy || "trash";
+    $("inputMaxFileSizeMb").value = String(cfg.maxFileSizeMb ?? 0);
+    $("toggleBulkGuard").checked = Boolean(cfg.bulkDeleteGuardEnabled);
+    $("inputBulkThreshold").value = String(cfg.bulkDeleteThreshold ?? 15);
+    $("inputBulkRatio").value = String(cfg.bulkDeleteRatioPercent ?? 30);
+    $("bulkGuardThresholds").classList.toggle("hidden", !cfg.bulkDeleteGuardEnabled);
+
+    $("toggleAiPullback").checked = Boolean(cfg.aiPullbackEnabled);
+    $("inputAiPullbackDir").value = cfg.aiPullbackSubfolder || "_AI润色回传";
+    $("aiPullbackRow").classList.toggle("hidden", !cfg.aiPullbackEnabled);
+
+    $("textareaIgnorePatterns").value = (cfg.ignorePatterns || []).join("\n");
+    $("inputDebounceMs").value = String(cfg.debounceMs ?? 2500);
+    $("inputReconcileSec").value = String(cfg.reconcileIntervalSec ?? 120);
+  }
+
+  function collectConfigFromForm() {
+    const ignoreLines = $("textareaIgnorePatterns")
+      .value.split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    return {
+      ...config,
+      syncEnabled: $("toggleSyncEnabled").checked,
+      syncInLowDataMode: $("toggleLowDataSync").checked,
+      launchAtLogin: $("toggleLaunchAtLogin").checked,
+      hideDockIcon: $("toggleHideDock").checked,
+      theme: $("selectTheme").value,
+      notifyMode: $("selectNotifyMode").value,
+      gdriveMode: selectedMode,
+      gdriveLocalRoot: $("inputGdriveLocalRoot").value.trim(),
+      pairs: draftPairs.map((p, idx) => ({
+        id: p.id || `pair_${Date.now()}_${idx}`,
+        name: p.name.trim() || `同步任务 ${idx + 1}`,
+        localWpsDir: p.localWpsDir.trim(),
+        gdriveSubfolder: p.gdriveSubfolder.trim() || "WPS Docs",
+        enabled: Boolean(p.enabled),
+      })),
+      googleApi: {
+        ...(config.googleApi || { clientId: "", clientSecret: "", refreshToken: "", accountEmail: "" }),
+        clientId: $("inputClientId").value.trim(),
+        clientSecret: $("inputClientSecret").value.trim(),
+      },
+      ignorePatterns: ignoreLines,
+      maxFileSizeMb: Math.max(0, parseInt($("inputMaxFileSizeMb").value || "0", 10) || 0),
+      deletePolicy: $("selectDeletePolicy").value,
+      bulkDeleteGuardEnabled: $("toggleBulkGuard").checked,
+      bulkDeleteThreshold: Math.max(2, parseInt($("inputBulkThreshold").value || "15", 10) || 15),
+      bulkDeleteRatioPercent: Math.max(5, parseInt($("inputBulkRatio").value || "30", 10) || 30),
+      aiPullbackEnabled: $("toggleAiPullback").checked,
+      aiPullbackSubfolder: $("inputAiPullbackDir").value.trim() || "_AI润色回传",
+      proxyUrl: $("inputProxyUrl").value.trim(),
+      debounceMs: Math.max(500, parseInt($("inputDebounceMs").value || "2500", 10) || 2500),
+      reconcileIntervalSec: Math.max(15, parseInt($("inputReconcileSec").value || "120", 10) || 120),
+    };
+  }
+
+  async function saveCurrentForm(toastMsg = "全部设置已保存并立即生效") {
+    try {
+      const next = collectConfigFromForm();
+      const saved = await invoke("save_config", { config: next });
+      renderConfig(saved);
+      showToast(toastMsg);
+    } catch (err) {
+      showToast(`保存失败：${err}`, true);
+    }
+  }
+
+  // Logs viewer
+  function renderLogs() {
+    const level = $("logLevelFilter").value;
+    const query = $("logSearchInput").value.trim().toLowerCase();
+    const viewer = $("logViewer");
+    viewer.innerHTML = "";
+
+    const filtered = allLogs.filter((entry) => {
+      if (level !== "ALL" && entry.level !== level) return false;
+      if (query && !entry.message.toLowerCase().includes(query)) return false;
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      viewer.innerHTML = '<div class="empty-state">暂无匹配的日志记录</div>';
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const entry of filtered) {
+      const line = document.createElement("div");
+      line.className = "log-line";
+      const ts = document.createElement("span");
+      ts.className = "log-ts";
+      ts.textContent = entry.timestamp;
+      const lvl = document.createElement("span");
+      lvl.className = `log-lvl ${entry.level}`;
+      lvl.textContent = entry.level;
+      const msg = document.createElement("span");
+      msg.textContent = entry.message;
+      line.append(ts, lvl, msg);
+      frag.appendChild(line);
+    }
+    viewer.appendChild(frag);
+    viewer.scrollTop = viewer.scrollHeight;
+  }
+
+  async function loadLogs() {
+    allLogs = await invoke("get_logs", { limit: 600 });
+    renderLogs();
+  }
+
+  // Wire UI Events
+  $("btnToggleCompact").addEventListener("click", () => {
+    isCompact = !isCompact;
+    document.body.classList.toggle("compact", isCompact);
+    $("btnToggleCompact").textContent = isCompact ? "标准视图" : "精简视图";
+    if (isCompact) switchTab("overview");
+    void invoke("set_compact_mode", { compact: isCompact });
+  });
+
+  $("btnSyncNow").addEventListener("click", () => void invoke("trigger_sync"));
+  $("btnGoSettings").addEventListener("click", () => switchTab("settings"));
+  $("btnOnboardingManual").addEventListener("click", () => switchTab("settings"));
+  $("btnQuickViewLogs").addEventListener("click", () => switchTab("logs"));
+  $("btnViewLogsFromSettings").addEventListener("click", () => switchTab("logs"));
+
+  $("btnRevealLogFromSettings").addEventListener("click", () => {
+    if (appInfo?.logFilePath) void invoke("reveal_in_folder", { path: appInfo.logFilePath });
+  });
+  $("btnRevealLog").addEventListener("click", () => {
+    if (appInfo?.logFilePath) void invoke("reveal_in_folder", { path: appInfo.logFilePath });
+  });
+
+  $("btnQuickAutoSetup").addEventListener("click", async () => {
+    const res = await invoke("detect_paths");
+    let changed = false;
+    if (res.wpsCandidates.length > 0 && draftPairs[0]) {
+      draftPairs[0].localWpsDir = res.wpsCandidates[0];
+      changed = true;
+    }
+    if (res.gdriveCandidates.length > 0) {
+      $("inputGdriveLocalRoot").value = res.gdriveCandidates[0];
+      changed = true;
+    }
+    if (changed) {
+      renderPairsEditor();
+      await saveCurrentForm("已自动识别目录并开始首轮同步！");
+    } else {
+      switchTab("settings");
+      showToast("未自动检测到本机目录，请手动选择文件夹", true);
+    }
+  });
+
+  $("btnApproveDelete").addEventListener("click", async () => {
+    if (state?.pendingDelete?.pairId) {
+      await invoke("approve_pending_delete", { pairId: state.pendingDelete.pairId });
+    }
+  });
+  $("btnCancelDelete").addEventListener("click", () => void invoke("cancel_pending_delete"));
+
+  // Immediate save for top switches & appearance
+  for (const id of [
+    "toggleSyncEnabled",
+    "toggleLowDataSync",
+    "toggleLaunchAtLogin",
+    "toggleHideDock",
+    "selectTheme",
+    "selectNotifyMode",
+  ]) {
+    $(id).addEventListener("change", () => void saveCurrentForm("开关状态已更新"));
+  }
+
+  $("toggleBulkGuard").addEventListener("change", (e) => {
+    $("bulkGuardThresholds").classList.toggle("hidden", !e.target.checked);
+  });
+  $("toggleAiPullback").addEventListener("change", (e) => {
+    $("aiPullbackRow").classList.toggle("hidden", !e.target.checked);
+  });
+
+  $("btnRefreshNet").addEventListener("click", () => void invoke("refresh_network"));
+
+  $("btnAddPair").addEventListener("click", () => {
+    const idx = draftPairs.length + 1;
+    draftPairs.push({
+      id: `pair_${Date.now()}`,
+      name: `同步任务 ${idx}`,
+      localWpsDir: "",
+      gdriveSubfolder: `WPS Docs/目录${idx}`,
+      enabled: true,
+    });
+    renderPairsEditor();
+  });
+
+  document.querySelectorAll("#modeSegmented .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => updateModePanels(btn.dataset.mode));
+  });
+
+  $("btnPickGdriveRoot").addEventListener("click", async () => {
+    const picked = await invoke("pick_directory", { title: "选择 Google Drive 桌面端根目录" });
+    if (picked) $("inputGdriveLocalRoot").value = picked;
+  });
+
+  $("btnAutoDetectGdrive").addEventListener("click", async () => {
+    const res = await invoke("detect_paths");
+    if (res.gdriveCandidates.length > 0) {
+      $("inputGdriveLocalRoot").value = res.gdriveCandidates[0];
+      showToast(`已检测到 Google Drive 目录：${res.gdriveCandidates[0]}`);
+    } else {
+      showToast("未检测到 Google Drive 桌面端目录，请手动选择或使用 API 模式", true);
+    }
+  });
+
+  $("btnImportCreds").addEventListener("click", async () => {
+    try {
+      const creds = await invoke("import_google_credentials");
+      if (creds) {
+        $("inputClientId").value = creds.clientId;
+        $("inputClientSecret").value = creds.clientSecret;
+        showToast("已导入 OAuth Client ID 与 Secret，请点击授权登录");
+      }
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+
+  $("btnAuthorizeGoogle").addEventListener("click", async () => {
+    const clientId = $("inputClientId").value.trim();
+    const clientSecret = $("inputClientSecret").value.trim();
+    const proxyUrl = $("inputProxyUrl").value.trim();
+    if (!clientId || !clientSecret) {
+      showToast("请先填写或导入 OAuth Client ID 与 Secret", true);
+      return;
+    }
+    const btn = $("btnAuthorizeGoogle");
+    btn.disabled = true;
+    btn.textContent = "等待浏览器授权...";
+    try {
+      const res = await invoke("authorize_google", { clientId, clientSecret, proxyUrl });
+      if (res.ok) {
+        showToast(`授权成功：${res.email || "Google Drive 已连接"}`);
+        renderConfig(await invoke("get_config"));
+      } else {
+        showToast(res.error || "授权失败", true);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "浏览器授权登录 Google";
+    }
+  });
+
+  $("btnDisconnectGoogle").addEventListener("click", async () => {
+    const updated = await invoke("disconnect_google");
+    renderConfig(updated);
+    showToast("已断开 Google 账号授权");
+  });
+
+  $("btnTestProxy").addEventListener("click", async () => {
+    const proxyUrl = $("inputProxyUrl").value.trim();
+    $("proxyTestResult").textContent = "正在测试连接 Google Drive API...";
+    try {
+      const msg = await invoke("test_proxy", { proxyUrl });
+      $("proxyTestResult").textContent = `✓ ${msg}`;
+      $("proxyTestResult").style.color = "var(--success)";
+    } catch (err) {
+      $("proxyTestResult").textContent = `✗ ${err}`;
+      $("proxyTestResult").style.color = "var(--danger)";
+    }
+  });
+
+  $("btnExportConfig").addEventListener("click", async () => {
+    try {
+      const ok = await invoke("export_config_file");
+      if (ok) showToast("配置已导出（已自动脱敏 OAuth 密钥）");
+    } catch (err) {
+      showToast(`导出失败：${err}`, true);
+    }
+  });
+
+  $("btnImportConfig").addEventListener("click", async () => {
+    try {
+      const imported = await invoke("import_config_file");
+      if (imported) {
+        renderConfig(imported);
+        showToast("配置导入成功并已应用");
+      }
+    } catch (err) {
+      showToast(`导入失败：${err}`, true);
+    }
+  });
+
+  async function runUpdateCheck(silent = false) {
+    if (!silent) $("updateCheckMsg").textContent = "正在检查新版本...";
+    try {
+      const res = await invoke("check_for_updates");
+      if (res.hasUpdate) {
+        latestReleaseUrl = res.releaseUrl;
+        $("updateBanner").classList.remove("hidden");
+        $("updateBannerTitle").textContent = `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`;
+        $("updateBannerDesc").textContent = "点击右侧前往 GitHub Releases 下载最新版本安装包。";
+        $("updateCheckMsg").textContent = `发现新版本 v${res.latestVersion}`;
+      } else if (!silent) {
+        $("updateCheckMsg").textContent = `当前 v${res.currentVersion} 已是最新版本`;
+      }
+    } catch (err) {
+      if (!silent) $("updateCheckMsg").textContent = `检查失败：${err}`;
+    }
+  }
+
+  $("btnCheckUpdates").addEventListener("click", () => void runUpdateCheck(false));
+  $("btnOpenReleaseUrl").addEventListener("click", () => {
+    if (latestReleaseUrl) void invoke("open_external_url", { url: latestReleaseUrl });
+  });
+
+  $("btnSaveAll").addEventListener("click", () => void saveCurrentForm());
+
+  $("logLevelFilter").addEventListener("change", renderLogs);
+  $("logSearchInput").addEventListener("input", renderLogs);
+  $("btnRefreshLogs").addEventListener("click", () => void loadLogs());
+  $("btnClearLogs").addEventListener("click", async () => {
+    await invoke("clear_logs");
+    await loadLogs();
+  });
+
+  async function init() {
+    appInfo = await invoke("get_app_info");
+    $("appVersionSub").textContent = `v${appInfo.version} · Rust 轻量内核 (${appInfo.platform}/${appInfo.arch})`;
+    $("logFilePathBar").textContent = `日志文件：${appInfo.logFilePath}`;
+    if (appInfo.platform !== "macos") {
+      $("rowHideDock").classList.add("hidden");
+    }
+
+    renderConfig(await invoke("get_config"));
+    renderState(await invoke("get_sync_state"));
+
+    await listen("sync:state", (evt) => renderState(evt.payload));
+    await listen("logs:entry", (evt) => {
+      allLogs.push(evt.payload);
+      if (allLogs.length > 1000) allLogs.shift();
+      if ($("panel-logs").classList.contains("active")) renderLogs();
+    });
+    await listen("ui:navigate", (evt) => switchTab(evt.payload));
+
+    // Silent background update check
+    setTimeout(() => void runUpdateCheck(true), 4000);
+  }
+
+  void init();
+})();

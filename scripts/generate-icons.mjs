@@ -3,8 +3,8 @@ import path from "path";
 import zlib from "zlib";
 import pngToIco from "png-to-ico";
 
-const buildDir = path.resolve(process.cwd(), "build");
-fs.mkdirSync(buildDir, { recursive: true });
+const iconsDir = path.resolve(process.cwd(), "src-tauri", "icons");
+fs.mkdirSync(iconsDir, { recursive: true });
 
 // Minimal CRC32 + PNG encoder (pure JS, zero native bindings)
 const crcTable = new Uint32Array(256);
@@ -38,8 +38,8 @@ function encodePng(width, height, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
@@ -48,7 +48,7 @@ function encodePng(width, height, rgba) {
   const raw = Buffer.alloc((stride + 1) * height);
   for (let y = 0; y < height; y++) {
     const rowStart = y * (stride + 1);
-    raw[rowStart] = 0; // filter none
+    raw[rowStart] = 0;
     rgba.copy(raw, rowStart + 1, y * stride, (y + 1) * stride);
   }
   const idat = zlib.deflateSync(raw, { level: 9 });
@@ -58,6 +58,21 @@ function encodePng(width, height, rgba) {
     makeChunk("IDAT", idat),
     makeChunk("IEND", Buffer.alloc(0)),
   ]);
+}
+
+function encodeIcns(entries) {
+  // Apple ICNS container wrapping PNG chunks (ic07=128, ic08=256, ic09=512, ic10=1024)
+  const chunks = entries.map(({ type, data }) => {
+    const header = Buffer.alloc(8);
+    header.write(type, 0, 4, "ascii");
+    header.writeUInt32BE(8 + data.length, 4);
+    return Buffer.concat([header, data]);
+  });
+  const totalLen = 8 + chunks.reduce((sum, c) => sum + c.length, 0);
+  const top = Buffer.alloc(8);
+  top.write("icns", 0, 4, "ascii");
+  top.writeUInt32BE(totalLen, 4);
+  return Buffer.concat([top, ...chunks]);
 }
 
 function sdfRoundedRect(px, py, cx, cy, halfW, halfH, r) {
@@ -78,20 +93,15 @@ function sdfSegment(px, py, x1, y1, x2, y2) {
   return Math.hypot(px - (x1 + t * vx), py - (y1 + t * vy));
 }
 
-/**
- * Signed distance to the sync arrows ring centered at (0.5, 0.5).
- */
-function syncGlyphCoverage(nx, ny, strokeW) {
+function syncGlyphCoverage(nx, ny, strokeW, includeDoc = true) {
   const cx = 0.5;
   const cy = 0.5;
   const r = 0.27;
   const dx = nx - cx;
   const dy = ny - cy;
   const dist = Math.hypot(dx, dy);
-  let angle = Math.atan2(dy, dx); // -PI..PI
-  if (angle < 0) angle += Math.PI * 2; // 0..2PI
-
-  // Two opposing arcs: top-right arc (210°..350°) and bottom-left arc (30°..170°)
+  let angle = Math.atan2(dy, dx);
+  if (angle < 0) angle += Math.PI * 2;
   const deg = (angle * 180) / Math.PI;
   const inTopArc = deg >= 205 && deg <= 345;
   const inBotArc = deg >= 25 && deg <= 165;
@@ -101,7 +111,6 @@ function syncGlyphCoverage(nx, ny, strokeW) {
     minD = Math.min(minD, Math.abs(dist - r));
   }
 
-  // Arrowheads at end of top arc (~345 deg) and end of bottom arc (~165 deg)
   const a1 = (345 * Math.PI) / 180;
   const ax1 = cx + r * Math.cos(a1);
   const ay1 = cy + r * Math.sin(a1);
@@ -114,13 +123,14 @@ function syncGlyphCoverage(nx, ny, strokeW) {
   minD = Math.min(minD, sdfSegment(nx, ny, ax2, ay2, ax2 + 0.08, ay2 + 0.06));
   minD = Math.min(minD, sdfSegment(nx, ny, ax2, ay2, ax2 - 0.045, ay2 + 0.09));
 
-  // Crisp hollow document icon in center (or subtle dot for tiny tray sizes)
+  const arcDist = minD - strokeW * 0.5;
+  if (!includeDoc) return arcDist;
+
   const docOuter = sdfRoundedRect(nx, ny, 0.5, 0.5, 0.095, 0.115, 0.025);
   const docOutline = Math.abs(docOuter) - strokeW * 0.28;
   const line1 = sdfSegment(nx, ny, 0.455, 0.47, 0.545, 0.47) - strokeW * 0.22;
   const line2 = sdfSegment(nx, ny, 0.455, 0.53, 0.525, 0.53) - strokeW * 0.22;
 
-  const arcDist = minD - strokeW * 0.5;
   return Math.min(arcDist, docOutline, line1, line2);
 }
 
@@ -154,7 +164,7 @@ function renderAppIcon(size, colorStart, colorEnd) {
         blendPixel(rgba, idx, r, g, b, bgAlpha);
       }
 
-      const gDist = syncGlyphCoverage(nx, ny, 0.068);
+      const gDist = syncGlyphCoverage(nx, ny, 0.068, size >= 48);
       const gAlpha = Math.max(0, Math.min(1, 0.5 - gDist / aa));
       if (gAlpha > 0) {
         blendPixel(rgba, idx, 255, 255, 255, gAlpha);
@@ -172,7 +182,7 @@ function renderTemplateTrayIcon(size) {
     for (let x = 0; x < size; x++) {
       const nx = (x + 0.5) / size;
       const idx = (y * size + x) * 4;
-      const gDist = syncGlyphCoverage(nx, ny, 0.095);
+      const gDist = syncGlyphCoverage(nx, ny, 0.1, false);
       const gAlpha = Math.max(0, Math.min(1, 0.5 - gDist / aa));
       if (gAlpha > 0) {
         blendPixel(rgba, idx, 0, 0, 0, gAlpha);
@@ -189,25 +199,37 @@ async function main() {
   const amber = [245, 158, 11];
   const red = [239, 68, 68];
 
-  // App icon (512x512 PNG for macOS/Linux & 256x256 for Windows ICO)
-  const icon512 = renderAppIcon(512, blue, emerald);
+  const icon32 = renderAppIcon(32, blue, emerald);
+  const icon128 = renderAppIcon(128, blue, emerald);
   const icon256 = renderAppIcon(256, blue, emerald);
-  fs.writeFileSync(path.join(buildDir, "icon.png"), icon512);
+  const icon512 = renderAppIcon(512, blue, emerald);
 
+  fs.writeFileSync(path.join(iconsDir, "32x32.png"), icon32);
+  fs.writeFileSync(path.join(iconsDir, "128x128.png"), icon128);
+  fs.writeFileSync(path.join(iconsDir, "128x128@2x.png"), icon256);
+  fs.writeFileSync(path.join(iconsDir, "icon.png"), icon512);
+
+  // macOS .icns
+  const icnsBuf = encodeIcns([
+    { type: "ic07", data: icon128 },
+    { type: "ic08", data: icon256 },
+    { type: "ic09", data: icon512 },
+  ]);
+  fs.writeFileSync(path.join(iconsDir, "icon.icns"), icnsBuf);
+
+  // Windows .ico
   const icoBuffer = await pngToIco([icon256]);
-  fs.writeFileSync(path.join(buildDir, "icon.ico"), icoBuffer);
+  fs.writeFileSync(path.join(iconsDir, "icon.ico"), icoBuffer);
 
-  // macOS menu bar Template icons (1x + 2x Retina)
-  fs.writeFileSync(path.join(buildDir, "trayTemplate.png"), renderTemplateTrayIcon(22));
-  fs.writeFileSync(path.join(buildDir, "trayTemplate@2x.png"), renderTemplateTrayIcon(44));
+  // macOS menu bar Template icons + Windows state tray icons
+  fs.writeFileSync(path.join(iconsDir, "trayTemplate.png"), renderTemplateTrayIcon(22));
+  fs.writeFileSync(path.join(iconsDir, "trayTemplate@2x.png"), renderTemplateTrayIcon(44));
+  fs.writeFileSync(path.join(iconsDir, "tray-win.png"), renderAppIcon(32, blue, emerald));
+  fs.writeFileSync(path.join(iconsDir, "tray-syncing.png"), renderAppIcon(32, blue, cyan));
+  fs.writeFileSync(path.join(iconsDir, "tray-paused.png"), renderAppIcon(32, amber, [217, 119, 6]));
+  fs.writeFileSync(path.join(iconsDir, "tray-error.png"), renderAppIcon(32, red, [185, 28, 28]));
 
-  // Windows color state tray icons (32x32)
-  fs.writeFileSync(path.join(buildDir, "tray-win.png"), renderAppIcon(32, blue, emerald));
-  fs.writeFileSync(path.join(buildDir, "tray-syncing.png"), renderAppIcon(32, blue, cyan));
-  fs.writeFileSync(path.join(buildDir, "tray-paused.png"), renderAppIcon(32, amber, [217, 119, 6]));
-  fs.writeFileSync(path.join(buildDir, "tray-error.png"), renderAppIcon(32, red, [185, 28, 28]));
-
-  console.log("Generated all app and tray icons in build/.");
+  console.log("Generated all Tauri v2 icons in src-tauri/icons/.");
 }
 
 main().catch((err) => {

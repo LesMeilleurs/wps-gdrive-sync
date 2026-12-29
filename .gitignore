@@ -1,8 +1,8 @@
 node_modules/
-dist/
-dist-test/
-release/
-build/macos/check_low_data
+target/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/macos/check_low_data
 *.log
 .DS_Store
 Thumbs.db

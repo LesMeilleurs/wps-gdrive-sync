@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WPS Drive Sync</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+              <rect width="24" height="24" rx="6" fill="url(#brandGrad)" />
+              <path
+                d="M7.5 11.5a4.5 4.5 0 0 1 8.1-2.7m.9 3.7a4.5 4.5 0 0 1-8.1 2.7"
+                stroke="#fff"
+                stroke-width="2"
+                stroke-linecap="round"
+              />
+              <path
+                d="M15.8 6.8v2.4h-2.4M8.2 17.2v-2.4h2.4"
+                stroke="#fff"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <defs>
+                <linearGradient id="brandGrad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#2563EB" />
+                  <stop offset="1" stop-color="#10B981" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">WPS Drive Sync</div>
+            <div class="brand-sub" id="appVersionSub">v2.0.0 · Rust 轻量内核</div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <nav class="nav-tabs" role="tablist">
+            <button class="nav-tab active" data-tab="overview" role="tab">同步进度</button>
+            <button class="nav-tab" data-tab="settings" role="tab">设置</button>
+            <button class="nav-tab" data-tab="logs" role="tab">同步日志</button>
+          </nav>
+          <button class="btn btn-ghost btn-xs" id="btnToggleCompact" title="切换精简浮窗 / 标准窗口">精简视图</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- ==================== TAB 1: OVERVIEW ==================== -->
+        <section class="tab-panel active" id="panel-overview">
+          <!-- Onboarding Banner when unconfigured -->
+          <div class="banner banner-info hidden" id="onboardingBanner">
+            <div>
+              <strong>快速开始（30 秒完成部署）</strong>
+              <p>点击右侧按钮自动扫描本机 WPS 云文档与 Google Drive 桌面端目录，默认镜像到 <code>WPS Docs</code>。</p>
+            </div>
+            <div class="inline-actions">
+              <button class="btn btn-primary btn-xs" id="btnQuickAutoSetup">一键自动检测并配置</button>
+              <button class="btn btn-secondary btn-xs" id="btnOnboardingManual">手动设置</button>
+            </div>
+          </div>
+
+          <!-- Bulk Delete Guard Warning Banner -->
+          <div class="banner banner-warn hidden" id="deleteGuardBanner">
+            <div class="banner-body">
+              <strong id="deleteGuardTitle">防误删保护已暂停同步</strong>
+              <p id="deleteGuardDesc"></p>
+              <div class="sample-paths" id="deleteGuardSamples"></div>
+            </div>
+            <div class="inline-actions">
+              <button class="btn btn-danger btn-xs" id="btnApproveDelete">确认同步删除</button>
+              <button class="btn btn-secondary btn-xs" id="btnCancelDelete">取消本次删除</button>
+            </div>
+          </div>
+
+          <!-- Update Banner -->
+          <div class="banner banner-success hidden" id="updateBanner">
+            <div>
+              <strong id="updateBannerTitle">发现新版本</strong>
+              <p id="updateBannerDesc"></p>
+            </div>
+            <button class="btn btn-primary btn-xs" id="btnOpenReleaseUrl">前往下载</button>
+          </div>
+
+          <!-- Hero Status & Progress Card -->
+          <div class="card hero-card">
+            <div class="hero-top">
+              <div class="status-group">
+                <span class="status-dot" id="statusDot"></span>
+                <div class="status-text-wrap">
+                  <div class="status-title" id="statusTitle">正在初始化...</div>
+                  <div class="status-message" id="statusMessage">准备加载同步状态</div>
+                </div>
+              </div>
+              <div class="hero-actions">
+                <button class="btn btn-primary" id="btnSyncNow">立即同步</button>
+              </div>
+            </div>
+
+            <div class="progress-block">
+              <div class="progress-meta">
+                <span class="progress-file" id="progressFile">就绪</span>
+                <span class="progress-pct" id="progressPct">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+              </div>
+              <div class="progress-counts">
+                <span>新增 <strong id="cntAdded">0</strong></span>
+                <span>更新 <strong id="cntUpdated">0</strong></span>
+                <span>删除 <strong id="cntDeleted">0</strong></span>
+                <span id="cntTransfer">空闲</span>
+              </div>
+            </div>
+
+            <div class="error-banner hidden" id="errorBanner"></div>
+          </div>
+
+          <!-- Stats Row -->
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="stat-label">已跟踪文件</div>
+              <div class="stat-value" id="statFiles">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">文件夹数</div>
+              <div class="stat-value" id="statFolders">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">上次同步</div>
+              <div class="stat-value stat-sm" id="statLastSync">尚未同步</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">网络状态</div>
+              <div class="stat-value stat-sm" id="statNetwork">检测中...</div>
+            </div>
+          </div>
+
+          <!-- Active Folder Mappings Card -->
+          <div class="card mapping-card">
+            <div class="card-header-row">
+              <h3>同步目录映射</h3>
+              <div class="inline-actions">
+                <span class="badge badge-blue">真镜像 · 增改删全同步</span>
+                <button class="btn btn-ghost btn-xs" id="btnGoSettings">管理目录</button>
+              </div>
+            </div>
+            <div class="mapping-list" id="mappingList"></div>
+          </div>
+
+          <!-- Recent Activity Feed -->
+          <div class="card activity-card">
+            <div class="card-header-row">
+              <h3>最近同步详情</h3>
+              <button class="btn btn-ghost btn-xs" id="btnQuickViewLogs">查看完整日志 →</button>
+            </div>
+            <div class="activity-list" id="activityList">
+              <div class="empty-state">暂无同步变更记录。文件新增、修改或删除后会实时显示在这里，点击可快速定位。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 2: SETTINGS ==================== -->
+        <section class="tab-panel" id="panel-settings">
+          <!-- Group 1: Core Switches & Appearance -->
+          <div class="card">
+            <h3 class="section-title">核心开关与界面</h3>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">同步开关</div>
+                <div class="setting-desc">开启后实时监听本机 WPS 目录，自动镜像新增、修改与删除到 Google Drive。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleSyncEnabled" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">低数据模式下仍然保持同步</div>
+                <div class="setting-desc">
+                  默认开启。关闭后，当 macOS 处于「低数据模式 / 个人热点」或 Windows 11 处于「按流量计费连接」时将自动暂停同步。
+                  <span class="net-inline" id="settingsNetStatus">检测中...</span>
+                  <button class="link-btn" id="btnRefreshNet">重新检测</button>
+                </div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleLowDataSync" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">开机自启动</div>
+                <div class="setting-desc">登录 macOS / Windows 11 时自动在后台托盘静默启动。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleLaunchAtLogin" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row" id="rowHideDock">
+              <div class="setting-info">
+                <div class="setting-name">纯菜单栏驻留（隐藏 macOS Dock 图标）</div>
+                <div class="setting-desc">开启后仅在顶部菜单栏显示托盘图标，不占用 Dock 程序坞位置。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleHideDock" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">外观主题与桌面通知</div>
+                <div class="setting-desc">手动选择浅色/深色主题，以及系统桌面弹窗提醒策略。</div>
+              </div>
+              <div class="inline-actions">
+                <select id="selectTheme" class="compact-select">
+                  <option value="system">跟随系统</option>
+                  <option value="light">浅色主题</option>
+                  <option value="dark">深色主题</option>
+                </select>
+                <select id="selectNotifyMode" class="compact-select">
+                  <option value="errors_and_warnings">仅报错与误删预警</option>
+                  <option value="all">全部同步通知</option>
+                  <option value="off">关闭桌面通知</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row no-border">
+              <div class="setting-info">
+                <div class="setting-name">同步日志</div>
+                <div class="setting-desc">查看每次增删改与网络状态变更的完整记录。</div>
+              </div>
+              <div class="inline-actions">
+                <button class="btn btn-secondary" id="btnViewLogsFromSettings">查看同步日志</button>
+                <button class="btn btn-ghost" id="btnRevealLogFromSettings">打开日志文件</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 2: Multi-Folder Sync Pairs -->
+          <div class="card">
+            <div class="card-header-row">
+              <h3 class="section-title no-mb">同步文件夹任务（支持多组目录）</h3>
+              <button class="btn btn-secondary btn-xs" id="btnAddPair">+ 添加同步目录</button>
+            </div>
+            <div class="field-hint mb-10">
+              每组任务都将保持 WPS 与 Google Drive 文件夹结构完全一致（默认保存在 <code>WPS Docs</code> 子文件夹下，可自由修改）。
+            </div>
+            <div class="pairs-editor" id="pairsEditor"></div>
+          </div>
+
+          <!-- Group 3: Google Drive Connection & Proxy -->
+          <div class="card">
+            <h3 class="section-title">Google Drive 连接与代理</h3>
+
+            <div class="form-group">
+              <label>连接方式</label>
+              <div class="segmented" id="modeSegmented">
+                <button type="button" class="seg-btn active" data-mode="local_folder">
+                  Google Drive 桌面端目录（推荐 · 零配置）
+                </button>
+                <button type="button" class="seg-btn" data-mode="google_api">
+                  Google Drive API 云端直连
+                </button>
+              </div>
+            </div>
+
+            <div id="modeLocalPanel" class="mode-panel">
+              <div class="form-group">
+                <label for="inputGdriveLocalRoot">Google Drive 桌面端根目录</label>
+                <div class="input-with-btn">
+                  <input
+                    type="text"
+                    id="inputGdriveLocalRoot"
+                    placeholder="macOS: ~/Library/CloudStorage/GoogleDrive-xxx/My Drive | Win: G:\我的云端硬盘"
+                  />
+                  <button class="btn btn-secondary" id="btnPickGdriveRoot">选择目录</button>
+                  <button class="btn btn-ghost" id="btnAutoDetectGdrive">自动检测</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="modeApiPanel" class="mode-panel hidden">
+              <div class="api-status-box">
+                <span id="apiStatusText">未连接 Google Drive 账号</span>
+                <button class="btn btn-ghost btn-xs hidden" id="btnDisconnectGoogle">断开连接</button>
+              </div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="inputClientId">OAuth Client ID</label>
+                  <input type="text" id="inputClientId" placeholder="xxxx.apps.googleusercontent.com" />
+                </div>
+                <div class="form-group">
+                  <label for="inputClientSecret">OAuth Client Secret</label>
+                  <input type="password" id="inputClientSecret" placeholder="GOCSPX-..." />
+                </div>
+              </div>
+              <div class="inline-actions mb-10">
+                <button class="btn btn-secondary" id="btnImportCreds">导入 credentials.json</button>
+                <button class="btn btn-primary" id="btnAuthorizeGoogle">浏览器授权登录 Google</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="inputProxyUrl">HTTP / SOCKS5 代理（可选，用于 Google Drive API 与检查更新）</label>
+              <div class="input-with-btn">
+                <input type="text" id="inputProxyUrl" placeholder="留空直连，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" />
+                <button class="btn btn-secondary" id="btnTestProxy">测试连通性</button>
+              </div>
+              <div class="field-hint" id="proxyTestResult"></div>
+            </div>
+          </div>
+
+          <!-- Group 4: Safety Guard, Deletion Policy, Ignore Rules & AI Pullback -->
+          <div class="card">
+            <h3 class="section-title">真镜像安全策略、过滤规则与 AI 回传</h3>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="selectDeletePolicy">同步删除方式</label>
+                <select id="selectDeletePolicy">
+                  <option value="trash">移入回收站 / Drive 垃圾箱（推荐，可找回）</option>
+                  <option value="permanent">直接彻底删除（不可恢复）</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="inputMaxFileSizeMb">单文件大小上限（MB，0 表示不限）</label>
+                <input type="number" id="inputMaxFileSizeMb" min="0" max="10240" value="0" />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">大批量删除防误删护栏</div>
+                <div class="setting-desc">单次待删除文件数或占比达到阈值时自动暂停并弹窗确认，防止 WPS 缓存异常导致 Google Drive 误清空。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleBulkGuard" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="form-row-2 mt-10" id="bulkGuardThresholds">
+              <div class="form-group">
+                <label for="inputBulkThreshold">触发确认的删除文件数阈值</label>
+                <input type="number" id="inputBulkThreshold" min="2" max="1000" value="15" />
+              </div>
+              <div class="form-group">
+                <label for="inputBulkRatio">触发确认的删除占比阈值（%）</label>
+                <input type="number" id="inputBulkRatio" min="5" max="100" value="30" />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-name">AI 润色回传目录（可选）</div>
+                <div class="setting-desc">开启后，Google Drive 目标目录下指定子目录中的文件会自动拉回本机 WPS 同名子目录（自动排除上行防止循环）。</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleAiPullback" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="form-group mt-10" id="aiPullbackRow">
+              <label for="inputAiPullbackDir">AI 润色回传子目录名</label>
+              <input type="text" id="inputAiPullbackDir" placeholder="_AI润色回传" />
+            </div>
+
+            <div class="form-group">
+              <label for="textareaIgnorePatterns">自定义忽略规则（每行一条 Glob 表达式）</label>
+              <textarea id="textareaIgnorePatterns" rows="4" placeholder="~$*&#10;*.tmp&#10;*.mp4"></textarea>
+            </div>
+
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="inputDebounceMs">变更防抖延迟（毫秒）</label>
+                <input type="number" id="inputDebounceMs" min="500" max="30000" step="500" value="2500" />
+              </div>
+              <div class="form-group">
+                <label for="inputReconcileSec">定时全量校准间隔（秒）</label>
+                <input type="number" id="inputReconcileSec" min="15" max="3600" step="15" value="120" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 5: Backup, Migration & Updates -->
+          <div class="card">
+            <h3 class="section-title">配置迁移与版本更新</h3>
+            <div class="inline-actions wrap">
+              <button class="btn btn-secondary" id="btnExportConfig">导出配置 JSON</button>
+              <button class="btn btn-secondary" id="btnImportConfig">导入配置 JSON</button>
+              <button class="btn btn-secondary" id="btnCheckUpdates">检查 GitHub 新版本</button>
+              <span class="field-hint" id="updateCheckMsg"></span>
+            </div>
+          </div>
+
+          <!-- Sticky Save Bar -->
+          <div class="sticky-save-bar">
+            <button class="btn btn-primary" id="btnSaveAll">保存全部设置并立即同步</button>
+            <span class="save-toast" id="saveToast"></span>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 3: LOGS ==================== -->
+        <section class="tab-panel" id="panel-logs">
+          <div class="card logs-card">
+            <div class="logs-toolbar">
+              <div class="logs-filters">
+                <select id="logLevelFilter">
+                  <option value="ALL">全部级别</option>
+                  <option value="INFO">INFO</option>
+                  <option value="WARN">WARN</option>
+                  <option value="ERROR">ERROR</option>
+                  <option value="DEBUG">DEBUG</option>
+                </select>
+                <input type="text" id="logSearchInput" placeholder="搜索文件名或关键字..." />
+              </div>
+              <div class="inline-actions">
+                <button class="btn btn-secondary btn-xs" id="btnRefreshLogs">刷新</button>
+                <button class="btn btn-secondary btn-xs" id="btnRevealLog">打开文件位置</button>
+                <button class="btn btn-ghost btn-xs" id="btnClearLogs">清空</button>
+              </div>
+            </div>
+            <div class="log-path-bar" id="logFilePathBar">日志文件：-</div>
+            <div class="log-viewer" id="logViewer"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
