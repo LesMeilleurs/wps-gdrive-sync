@@ -57,6 +57,9 @@ pub struct BaselineStore {
 }
 
 impl BaselineStore {
+    pub(crate) fn directory(&self) -> &Path {
+        self.path.parent().unwrap()
+    }
     pub fn new(config_dir: impl AsRef<Path>) -> Self {
         let dir = config_dir.as_ref();
         let _ = fs::create_dir_all(dir);

@@ -236,12 +236,18 @@ impl ConfigStore {
     }
 
     pub fn replace(&self, next: AppConfig) -> Result<AppConfig, String> {
+        if next.sync_enabled {
+            crate::bridge::validate(&next)?;
+        }
         let clean = sanitize_config(next);
+        if clean.sync_enabled {
+            crate::bridge::validate(&clean)?;
+        }
         {
             let mut guard = self.inner.write().unwrap();
+            self.save(&clean)?;
             *guard = clean.clone();
         }
-        self.save(&clean)?;
         Ok(clean)
     }
 

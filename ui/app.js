@@ -83,12 +83,14 @@
   };
 
   const PAIR_MODE_LABELS = {
+    wps_bridge: "合并镜像",
     safe_mirror: "安全镜像",
     bidirectional: "双向同步",
     date_archive: "按日期归档",
   };
 
   const PAIR_MODE_HINTS = {
+    wps_bridge: "WPS 本地完整目录 → Drive。禁止回写，缺失至少 24 小时并经三次扫描才可移入回收站。",
     safe_mirror:
       "多端三方快照：只删本机见过且真删的文件；其他电脑新写的文件自动保留不删，云端新版不被旧版覆盖。",
     bidirectional:
@@ -201,11 +203,12 @@
     const dgBanner = $("deleteGuardBanner");
     if (state.pendingDelete) {
       const pd = state.pendingDelete;
+      $("btnPullDelete").hidden = Boolean(config?.pairs.some(p => p.id === pd.pairId && p.syncMode === "wps_bridge"));
       dgBanner.classList.remove("hidden");
       $("deleteGuardTitle").textContent = `防误删保护：任务「${pd.pairName}」有 ${pd.deleteCount} 个历史文件待确认`;
       $("deleteGuardDesc").textContent = `其余新增与修改已完成同步（不阻塞）。以下 ${pd.deleteCount} / ${pd.totalRemoteFiles} 个本机曾同步过的文件已从本机消失，请选择处置方式：`;
       $("deleteGuardSamples").textContent =
-        pd.samplePaths.join("\n") + (pd.deleteCount > pd.samplePaths.length ? "\n..." : "");
+        (pd.allPaths?.length ? pd.allPaths : pd.samplePaths).join("\n");
     } else {
       dgBanner.classList.add("hidden");
     }
@@ -363,6 +366,10 @@
         <option value="bidirectional">双向智能同步（台式机 ↔ 笔记本自动拉回新版 · 冲突留副本）</option>
         <option value="date_archive">按日期归档（专为 WPS 云文档缓存 · 只增不删按 YYYY-MM-DD/ 存储）</option>
       `;
+      if (currentMode === "wps_bridge") {
+        selMode.add(new Option("合并镜像 · 单向", "wps_bridge"));
+        selMode.disabled = true;
+      }
       selMode.value = currentMode;
       const modeHint = document.createElement("div");
       modeHint.className = "field-hint";
@@ -440,6 +447,7 @@
       inp2.addEventListener("input", (e) => {
         draftPairs[idx].gdriveSubfolder = e.target.value;
       });
+      if (currentMode === "wps_bridge") inp1.disabled = inp2.disabled = pickBtn.disabled = autoBtn.disabled = true;
       g2.append(l2, inp2);
 
       // Flatten option for DateArchive mode
@@ -652,50 +660,86 @@
     if (appInfo?.logFilePath) void invoke("reveal_in_folder", { path: appInfo.logFilePath });
   });
 
-  $("btnQuickAutoSetup").addEventListener("click", async () => {
-    const res = await invoke("detect_paths");
-    let changed = false;
-    const syncDirs = res.wpsCandidates || [];
-    const cacheDirs = res.wpsCacheCandidates || [];
-
-    if (syncDirs.length > 0 && draftPairs[0]) {
-      draftPairs[0].localWpsDir = syncDirs[0];
-      draftPairs[0].syncMode = "safe_mirror";
-      changed = true;
-    } else if (cacheDirs.length > 0 && draftPairs[0]) {
-      draftPairs[0].name = "WPS 云文档缓存（按日期归档）";
-      draftPairs[0].localWpsDir = cacheDirs[0];
-      draftPairs[0].gdriveSubfolder = "WPS 云文档缓存";
-      draftPairs[0].syncMode = "date_archive";
-      draftPairs[0].flattenDateArchive = true;
-      changed = true;
-    }
-
-    if (syncDirs.length > 0 && cacheDirs.length > 0 && !draftPairs.some((p) => p.syncMode === "date_archive")) {
-      draftPairs.push({
-        id: `cache_${Date.now()}`,
-        name: "WPS 云文档缓存（按日期归档）",
-        localWpsDir: cacheDirs[0],
-        gdriveSubfolder: "WPS 云文档缓存",
-        enabled: true,
-        syncMode: "date_archive",
-        flattenDateArchive: true,
-      });
-      changed = true;
-    }
-
-    if (res.gdriveCandidates.length > 0) {
-      $("inputGdriveLocalRoot").value = res.gdriveCandidates[0];
-      changed = true;
-    }
-    if (changed) {
-      renderPairsEditor();
-      await saveCurrentForm("已自动识别目录并开始首轮同步！");
-    } else {
-      switchTab("settings");
-      showToast("未自动检测到本机目录，请手动选择文件夹", true);
-    }
-  });
+  const wizard = $("bridge");
+  const field = name => $("bridge" + name);
+  let plan = null, revision = 0;
+  function resetPreview() {
+    revision++;
+    plan = null;
+    field("Report").textContent = "";
+    field("Consent").checked = false;
+    field("Save").disabled = true;
+  }
+  function openWizard() {
+    resetPreview();
+    field("Name").value = field("Dest").value = field("Source").textContent = "";
+    field("Root").textContent = config.gdriveLocalRoot || "";
+    field("RootPick").disabled = Boolean(config.gdriveLocalRoot && config.pairs.some(p => p.localWpsDir));
+    if (field("RootPick").disabled) field("RootPick").textContent = "沿用已保存的 Drive 根目录";
+    else field("RootPick").textContent = "选择我的云端硬盘目录";
+    wizard.showModal();
+  }
+  $("btnQuickAutoSetup").onclick = $("btnBridge").onclick = openWizard;
+  field("Close").onclick = () => wizard.close();
+  field("Name").oninput = () => {
+    resetPreview();
+    field("Source").textContent = "";
+    field("Dest").value = "WPS Docs/" + field("Name").value.trim();
+  };
+  field("Dest").oninput = resetPreview;
+  field("Consent").onchange = () => {field("Save").disabled = !(plan && field("Consent").checked);};
+  for (const action of ["Create", "Pick", "RootPick"]) {
+    field(action).onclick = async () => {
+      resetPreview();
+      try {
+        const name = field("Name").value.trim();
+        if (action === "Create" && !name) throw Error("请先填写同名文件夹名称");
+        const title = {Create:"选择新目录的上级文件夹", Pick:"选择 WPS 已合并的完整目录", RootPick:"选择 Google Drive 桌面端目录"}[action];
+        const dir = await invoke("pick_directory", {title});
+        if (!dir) return;
+        resetPreview();
+        if (action === "RootPick") field("Root").textContent = dir;
+        else {
+          const source = action === "Create" ? await invoke("create_bridge_source", {parent:dir,name}) : dir;
+          field("Name").value = source.split(/[\\/]/).pop();
+          field("Dest").value = "WPS Docs/" + field("Name").value;
+          field("Source").textContent = source;
+        }
+      } catch (e) { field("Report").textContent = String(e); }
+    };
+  }
+  field("Preview").onclick = async () => {
+    resetPreview();
+    const token = revision;
+    try {
+      const localWpsDir = field("Source").textContent;
+      const gdriveLocalRoot = field("Root").textContent;
+      const gdriveSubfolder = field("Dest").value.trim().replace(/\\/g,"/");
+      if (!localWpsDir || !gdriveLocalRoot || !gdriveSubfolder) throw Error("请先选好来源、Drive 根目录和专用子目录");
+      if (config.gdriveMode === "google_api") throw Error("请先在设置里切换至桌面端并保存，避免改变已有 API 任务");
+      const pairs = config.pairs.filter(p => p.localWpsDir || p.id !== "default");
+      const id = "bridge_" + Date.now();
+      const pair = {id,name:field("Name").value.trim(),localWpsDir,gdriveSubfolder,enabled:true,syncMode:"wps_bridge",flattenDateArchive:false};
+      const next = {...config,syncEnabled:true,gdriveMode:"local_folder",gdriveLocalRoot,pairs:[...pairs,pair]};
+      field("Report").textContent = "正在检查文件和目录…";
+      const view = await invoke("preview_bridge", {config:next,id});
+      if (revision !== token) return;
+      field("Report").textContent = "符合条件 " + view.files + " 个文件 · " + formatBytes(view.bytes) + " · 过滤 " + view.skipped + " 个\n目标 " + view.target + "\n启用任务共 " + next.pairs.filter(p=>p.enabled && p.localWpsDir).length + " 个";
+      plan = next;
+      field("Consent").onchange();
+    } catch(e) {if (revision === token) field("Report").textContent = String(e);}
+  };
+  field("Save").onclick = async () => {
+    if (!plan || !field("Consent").checked) return;
+    field("Save").disabled = true;
+    try {
+      const saved = await invoke("save_config", {config:plan});
+      renderConfig(saved);
+      wizard.close();
+      switchTab("overview");
+      showToast("镜像任务已启用，请在概览核对同步结果");
+    } catch(e) {resetPreview();field("Report").textContent = String(e);}
+  };
 
   $("btnSkipDelete").addEventListener("click", () => void invoke("skip_pending_delete"));
   $("btnPullDelete").addEventListener("click", async () => {
@@ -710,21 +754,11 @@
   });
   $("btnApproveDelete").addEventListener("click", async () => {
     if (state?.pendingDelete?.pairId) {
-      await invoke("approve_pending_delete", { pairId: state.pendingDelete.pairId });
+      try {
+        await invoke("approve_pending_delete", {pairId:state.pendingDelete.pairId,createdAt:state.pendingDelete.createdAt});
+      } catch (e) {showToast(String(e),true);}
     }
   });
-
-  // Immediate save for top switches & appearance
-  for (const id of [
-    "toggleSyncEnabled",
-    "toggleLowDataSync",
-    "toggleLaunchAtLogin",
-    "toggleHideDock",
-    "selectTheme",
-    "selectNotifyMode",
-  ]) {
-    $(id).addEventListener("change", () => void saveCurrentForm("开关状态已更新"));
-  }
 
   $("toggleOfficeWhitelist").addEventListener("change", (e) => {
     $("officeWhitelistRow").classList.toggle("hidden", !e.target.checked);

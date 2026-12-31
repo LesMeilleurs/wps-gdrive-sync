@@ -294,10 +294,23 @@ async fn trigger_sync(state: State<'_, AppState>) -> Result<bool, String> {
 
 #[tauri::command]
 async fn approve_pending_delete(
+    created_at: String,
     state: State<'_, AppState>,
     pair_id: String,
 ) -> Result<bool, String> {
-    Ok(state.engine.approve_pending_delete(&pair_id).await)
+    if state
+        .engine
+        .snapshot()
+        .pending_delete
+        .map(|pd| pd.created_at)
+        != Some(created_at.clone())
+    {
+        return Err("清单已变化，请重新核对".into());
+    }
+    Ok(state
+        .engine
+        .approve_pending_delete(&pair_id, &created_at)
+        .await)
 }
 
 #[tauri::command]
@@ -326,6 +339,24 @@ fn refresh_network(state: State<'_, AppState>) -> NetworkStatus {
 #[tauri::command]
 fn detect_paths() -> DetectedPaths {
     detect_local_paths()
+}
+
+#[tauri::command]
+fn create_bridge_source(parent: String, name: String) -> Result<String, String> {
+    sync_core::bridge::create_source(&parent, &name)
+}
+
+#[tauri::command]
+async fn preview_bridge(
+    config: AppConfig,
+    id: String,
+) -> Result<sync_core::bridge::Preview, String> {
+    tokio::task::spawn_blocking(move || {
+        sync_core::bridge::validate(&config)?;
+        sync_core::bridge::preview(&sync_core::config::sanitize_config(config), &id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -606,36 +637,8 @@ fn main() {
             let config_store = Arc::new(ConfigStore::new(&data_dir));
             let logger = Arc::new(AppLogger::new(data_dir.join("logs"), "sync.log"));
 
-            // Auto-detect paths on first run if empty
-            let initial_cfg = config_store.get();
-            let first_empty = initial_cfg
-                .pairs
-                .first()
-                .map(|p| p.local_wps_dir.is_empty())
-                .unwrap_or(false);
-            if first_empty || initial_cfg.gdrive_local_root.is_empty() {
-                let detected = detect_local_paths();
-                let _ = config_store.update_with(|c| {
-                    if let Some(first) = c.pairs.first_mut() {
-                        if first.local_wps_dir.is_empty() {
-                            if let Some(wps) = detected.wps_candidates.first() {
-                                first.local_wps_dir = wps.clone();
-                            }
-                        }
-                    }
-                    if c.gdrive_local_root.is_empty() {
-                        if let Some(gd) = detected.gdrive_candidates.first() {
-                            c.gdrive_local_root = gd.clone();
-                        }
-                    }
-                });
-            }
-
-            let engine = SyncEngine::new(
-                Arc::clone(&config_store),
-                Arc::clone(&logger),
-                resource_dir,
-            );
+            let engine =
+                SyncEngine::new(Arc::clone(&config_store), Arc::clone(&logger), resource_dir);
 
             // Apply initial macOS Dock policy
             let cfg_now = config_store.get();
@@ -732,7 +735,12 @@ fn main() {
             let store_for_events = Arc::clone(&config_store);
             tauri::async_runtime::spawn(async move {
                 let mut last_status = SyncStatusCode::Unconfigured;
-                while let Ok(snapshot) = state_rx.recv().await {
+                loop {
+                    let snapshot = match state_rx.recv().await {
+                        Ok(value) => value,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     let cfg = store_for_events.get();
                     update_tray(&app_handle_state, &snapshot, cfg.sync_enabled);
                     let _ = app_handle_state.emit("sync:state", &snapshot);
@@ -782,7 +790,12 @@ fn main() {
             let mut log_rx = logger.subscribe();
             let app_handle_log = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(entry) = log_rx.recv().await {
+                loop {
+                    let entry = match log_rx.recv().await {
+                        Ok(value) => value,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
                     let _ = app_handle_log.emit("logs:entry", &entry);
                 }
             });
@@ -820,6 +833,8 @@ fn main() {
             refresh_network,
             detect_paths,
             pick_directory,
+            create_bridge_source,
+            preview_bridge,
             import_google_credentials,
             authorize_google,
             disconnect_google,

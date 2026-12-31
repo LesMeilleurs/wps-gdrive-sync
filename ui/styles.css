@@ -186,6 +186,8 @@ body {
 }
 
 .sample-paths {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   margin-top: 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
@@ -990,3 +992,23 @@ textarea:focus {
 .hidden {
   display: none !important;
 }
+
+#bridge {
+  width: min(540px, 94vw);
+  max-height: 90vh;
+  padding: 24px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  overflow: auto;
+  font-size: 14px;
+  line-height: 1.6;
+}
+#bridge::backdrop { background: rgb(12 21 40 / 48%); }
+#bridge p, #bridge output { display: block; color: var(--text-muted); margin: 8px 0; overflow-wrap: anywhere; }
+#bridge label { display: block; margin: 16px 0 8px; font-weight: 600; }
+#bridge input:not([type=checkbox]) { width: 100%; padding: 9px; border-radius: 8px; background: var(--surface-alt); color: var(--text); border: 1px solid var(--border); margin-bottom: 8px; }
+#bridgeReport:not(:empty) { padding: 10px; border-left: 3px solid var(--primary); background: var(--surface-alt); white-space: pre-line; overflow-wrap: anywhere; }
+#bridge button:disabled { opacity: .5; cursor: default; }

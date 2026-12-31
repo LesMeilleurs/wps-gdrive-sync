@@ -28,7 +28,7 @@
           </div>
           <div>
             <div class="brand-title">WPS Drive Sync</div>
-            <div class="brand-sub" id="appVersionSub">v2.0.0 · Rust 轻量内核</div>
+            <div class="brand-sub" id="appVersionSub">v2.2.0 · Rust 轻量内核</div>
           </div>
         </div>
 
@@ -48,11 +48,11 @@
           <!-- Onboarding Banner when unconfigured -->
           <div class="banner banner-info hidden" id="onboardingBanner">
             <div>
-              <strong>快速开始（30 秒完成部署）</strong>
-              <p>点击右侧按钮自动扫描本机 WPS 云文档与 Google Drive 桌面端目录，默认镜像到 <code>WPS Docs</code>。</p>
+              <strong>从 WPS 合并同步文件夹开始</strong>
+              <p>选择已下载到本机的完整文件夹，预览后单向复制到 Google Drive。</p>
             </div>
             <div class="inline-actions">
-              <button class="btn btn-primary btn-xs" id="btnQuickAutoSetup">一键自动检测并配置</button>
+              <button class="btn btn-primary btn-xs" id="btnQuickAutoSetup">合并同步向导</button>
               <button class="btn btn-secondary btn-xs" id="btnOnboardingManual">手动设置</button>
             </div>
           </div>
@@ -162,7 +162,7 @@
         <section class="tab-panel" id="panel-settings">
           <!-- Group 1: Core Switches & Appearance -->
           <div class="card">
-            <h3 class="section-title">核心开关与界面</h3>
+            <h3 class="section-title">核心开关与界面 · 保存后生效</h3>
 
             <div class="setting-row">
               <div class="setting-info">
@@ -246,14 +246,15 @@
           <!-- Group 2: Multi-Folder Sync Pairs -->
           <div class="card">
             <div class="card-header-row">
-              <h3 class="section-title no-mb">同步文件夹任务（支持双存储方案）</h3>
+              <h3 class="section-title no-mb">同步任务</h3>
               <div class="inline-actions wrap">
+                <button class="btn btn-primary btn-xs" id="btnBridge">+ 合并同步向导</button>
                 <button class="btn btn-secondary btn-xs" id="btnAddCachePair">+ 添加云文档缓存（按日期归档）</button>
                 <button class="btn btn-secondary btn-xs" id="btnAddPair">+ 添加同步目录</button>
               </div>
             </div>
             <div class="field-hint mb-10">
-              推荐两套存储并行（允许不同目标目录间重复）：① <strong>WPS 自动同步 / 本地文档</strong> → <code>WPS Docs</code>（安全镜像或双向同步，多台电脑不误删、不旧盖新）；② <strong>WPS 云文档缓存</strong> → <code>WPS 云文档缓存</code>（按日期 <code>YYYY-MM-DD/</code> 只增不删归档）。
+              推荐用合并同步向导添加工作或个人目录。缓存归档只增不删，可能保留已从 WPS 删除的文件。
             </div>
             <div class="pairs-editor" id="pairsEditor"></div>
           </div>
@@ -345,7 +346,7 @@
 
             <div class="form-row-2 mt-10">
               <div class="form-group">
-                <label for="selectDeletePolicy">同步删除方式</label>
+                <label for="selectDeletePolicy">同步删除方式（合并镜像固定使用回收站）</label>
                 <select id="selectDeletePolicy">
                   <option value="trash">移入回收站 / Drive 垃圾箱（推荐，可找回）</option>
                   <option value="permanent">直接彻底删除（不可恢复）</option>
@@ -360,7 +361,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">大批量删除防误删护栏</div>
-                <div class="setting-desc">单次待删除文件数或占比达到阈值时自动暂停并弹窗确认，防止 WPS 缓存异常导致 Google Drive 误清空。</div>
+                <div class="setting-desc">合并镜像强制启用。单次待删除文件数或占比达到阈值时自动暂停并弹窗确认，防止 WPS 缓存异常导致 Google Drive 误清空。</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="toggleBulkGuard" />
@@ -382,7 +383,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">AI 润色回传目录（可选）</div>
-                <div class="setting-desc">开启后，Google Drive 目标目录下指定子目录中的文件会自动拉回本机 WPS 同名子目录（自动排除上行防止循环）。</div>
+                <div class="setting-desc">合并镜像始终禁止回写。其他镜像模式开启后，Google Drive 目标目录下指定子目录中的文件会自动拉回本机 WPS 同名子目录（自动排除上行防止循环）。</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="toggleAiPullback" />
@@ -457,6 +458,23 @@
       </main>
     </div>
 
+    <dialog id="bridge" aria-labelledby="bridgeTitle">
+      <div class="card-header-row"><h2 id="bridgeTitle">WPS 合并同步</h2><button class="btn btn-ghost" id="bridgeClose">关闭</button></div>
+      <p>仅在一台个人电脑运行。向导使用已保存的设置，完成后将启用同步并运行所有已启用任务。</p>
+      <label for="bridgeName">1　WPS 云端文件夹名</label>
+      <input id="bridgeName" placeholder="例如 Sync Test" />
+      <p>在 iCloud、OneDrive 和 Drive 之外创建同名空目录。在 WPS 的「同步文件夹」中选它，确认「合并同步」，等文件全部下载。已合并可直接选择。</p>
+      <div class="inline-actions"><button class="btn btn-secondary" id="bridgeCreate">新建同名空目录</button><button class="btn btn-secondary" id="bridgePick">选择已合并目录</button></div>
+      <output id="bridgeSource"></output>
+      <label for="bridgeDest">2　Google Drive 桌面端 · 专用子目录</label>
+      <input id="bridgeDest" placeholder="WPS Docs/Sync Test" />
+      <button class="btn btn-secondary" id="bridgeRootPick">选择我的云端硬盘目录</button>
+      <output id="bridgeRoot"></output>
+      <p>只写入 Drive 副本。源文件缺失满 24 小时且至少三次扫描后移入回收站。空来源或批量删除需确认。</p>
+      <div id="bridgeReport" role="status"></div>
+      <label class="bridgeCheck"><input type="checkbox" id="bridgeConsent" />已确认完整下载，并有权将所选文件复制至此 Drive</label>
+      <div class="inline-actions"><button class="btn btn-secondary" id="bridgePreview">预览文件</button><button class="btn btn-primary" disabled id="bridgeSave">启用单向镜像</button></div>
+    </dialog>
     <script src="app.js"></script>
   </body>
 </html>

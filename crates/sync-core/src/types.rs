@@ -14,6 +14,7 @@ pub enum GDriveMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PairSyncMode {
+    WpsBridge,
     /// 安全单向镜像（三方快照：只删本机见过且真删的文件，保护云端新文件与云端新版）
     #[default]
     SafeMirror,

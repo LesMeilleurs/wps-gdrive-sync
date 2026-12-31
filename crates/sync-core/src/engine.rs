@@ -15,7 +15,7 @@ use crate::types::{
 };
 use chrono::Utc;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -64,7 +64,6 @@ pub struct SyncEngine {
     state_tx: broadcast::Sender<SyncStateSnapshot>,
     sync_mutex: AsyncMutex<()>,
     cancel_flag: Arc<AtomicBool>,
-    approved_delete_pairs: Mutex<HashSet<String>>,
     watchers: Mutex<Vec<RecommendedWatcher>>,
     reconcile_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     debounce_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -96,7 +95,6 @@ impl SyncEngine {
             state_tx,
             sync_mutex: AsyncMutex::new(()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            approved_delete_pairs: Mutex::new(HashSet::new()),
             watchers: Mutex::new(Vec::new()),
             reconcile_handle: Mutex::new(None),
             debounce_tx: Mutex::new(None),
@@ -207,6 +205,21 @@ impl SyncEngine {
         }
 
         if let Err(reason) = self.validate_config(&cfg) {
+            // A desktop volume can be missing during OS login. Retry without
+            // creating the source or interpreting an unavailable tree as empty.
+            if enabled_pairs
+                .iter()
+                .any(|p| p.sync_mode == crate::types::PairSyncMode::WpsBridge)
+            {
+                let engine = Arc::clone(self);
+                let retry = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(cfg.reconcile_interval_sec)).await;
+                        engine.sync_now("retry_mount").await;
+                    }
+                });
+                *self.reconcile_handle.lock().unwrap() = Some(retry);
+            }
             {
                 let mut g = self.state.write().unwrap();
                 g.status = SyncStatusCode::Unconfigured;
@@ -272,6 +285,9 @@ impl SyncEngine {
 
             let watcher_res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 if let Ok(event) = res {
+                    if matches!(event.kind, notify::EventKind::Access(_)) {
+                        return;
+                    }
                     let relevant = event.paths.iter().any(|p| {
                         p.strip_prefix(&root_clone)
                             .ok()
@@ -329,6 +345,7 @@ impl SyncEngine {
     }
 
     fn validate_config(&self, cfg: &AppConfig) -> Result<(), String> {
+        crate::bridge::validate(cfg)?;
         let active: Vec<_> = cfg
             .pairs
             .iter()
@@ -366,19 +383,15 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub async fn approve_pending_delete(self: &Arc<Self>, pair_id: &str) -> bool {
-        self.approved_delete_pairs
-            .lock()
-            .unwrap()
-            .insert(pair_id.to_string());
-        {
-            let mut g = self.state.write().unwrap();
-            g.pending_delete = None;
-        }
-        self.logger
-            .info(format!("用户已确认大批量删除任务 ({pair_id})，继续执行同步。"));
-        self.emit_snapshot();
-        self.sync_now("approved_bulk_delete").await
+    pub async fn approve_pending_delete(self: &Arc<Self>, pair_id: &str, created_at: &str) -> bool {
+        let Some(pd) = self
+            .snapshot()
+            .pending_delete
+            .filter(|p| p.pair_id == pair_id && p.created_at == created_at)
+        else {
+            return false;
+        };
+        self.sync_inner("approved_bulk_delete", Some(pd)).await
     }
 
     /// Keeps the pending-delete files on Google Drive permanently (suppresses repeated delete warnings)
@@ -429,6 +442,9 @@ impl SyncEngine {
         let Some(pair) = cfg.pairs.iter().find(|p| p.id == pair_id).cloned() else {
             return Err("未找到对应的同步目录任务".to_string());
         };
+        if pair.sync_mode == crate::types::PairSyncMode::WpsBridge {
+            return Err("合并镜像禁止写回 WPS".into());
+        }
         let paths = if pd.all_paths.is_empty() {
             pd.sample_paths.clone()
         } else {
@@ -503,6 +519,13 @@ impl SyncEngine {
     }
 
     pub async fn sync_now(self: &Arc<Self>, reason: &str) -> bool {
+        self.sync_inner(reason, None).await
+    }
+    async fn sync_inner(
+        self: &Arc<Self>,
+        reason: &str,
+        approval: Option<PendingDeleteWarning>,
+    ) -> bool {
         let _guard = self.sync_mutex.lock().await;
         self.cancel_flag.store(false, Ordering::Relaxed);
 
@@ -533,13 +556,19 @@ impl SyncEngine {
             let mut g = self.state.write().unwrap();
             g.network = net.clone();
         }
-        if !net.online && cfg.gdrive_mode == GDriveMode::GoogleApi {
+        if !net.online
+            && (cfg.gdrive_mode == GDriveMode::GoogleApi
+                || cfg
+                    .pairs
+                    .iter()
+                    .any(|p| p.enabled && p.sync_mode == crate::types::PairSyncMode::WpsBridge))
+        {
             {
                 let mut g = self.state.write().unwrap();
                 g.status = SyncStatusCode::Offline;
                 g.status_message = "当前处于离线状态，恢复联网后将自动同步".to_string();
             }
-            self.logger.warn("当前无网络连接，跳过本次 Google Drive API 同步。");
+            self.logger.warn("当前无网络连接，跳过本次同步。");
             self.emit_snapshot();
             return false;
         }
@@ -604,11 +633,11 @@ impl SyncEngine {
 
         for pair in &active_pairs {
             let matcher = Self::build_matcher(&cfg, excluded_top.clone(), cfg.max_file_size_mb);
-            let force_delete = self
-                .approved_delete_pairs
-                .lock()
-                .unwrap()
-                .remove(&pair.id);
+            let approved_paths = approval
+                .as_ref()
+                .filter(|pd| pd.pair_id == pair.id)
+                .map(|pd| pd.all_paths.as_slice());
+            let force_delete = approved_paths.is_some();
 
             let engine_ref = Arc::clone(self);
             let on_prog = move |prog: SyncProgress| {
@@ -642,6 +671,7 @@ impl SyncEngine {
                 GDriveMode::LocalFolder => {
                     let gdrive_root = PathBuf::from(&cfg.gdrive_local_root);
                     let opts = LocalSyncOptions {
+                        approved_paths,
                         pair,
                         gdrive_local_root: &gdrive_root,
                         ignore: &matcher,
@@ -751,7 +781,7 @@ impl SyncEngine {
             parts.push(format!("AI回传 {}", total_pullback));
         }
         if total_protected > 0 {
-            parts.push(format!("防旧盖新保护 {}", total_protected));
+            parts.push(format!("已保护或等待复核 {}", total_protected));
         }
 
         let summary = if total_changes == 0 && total_protected == 0 {

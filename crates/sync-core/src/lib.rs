@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod config;
 pub mod engine;
 pub mod gdrive_api;
@@ -411,5 +412,44 @@ mod tests {
             fs::read_to_string(laptop_wps.join("台式机新文件.docx")).unwrap(),
             "from desktop"
         );
+    }
+
+    #[tokio::test]
+    async fn bridge_engine_resumes_after_network_and_source_recover() {
+        let base = tempdir().unwrap();
+        let store = Arc::new(ConfigStore::new(base.path().join("cfg")));
+        let logger = Arc::new(AppLogger::new(base.path().join("logs"), "sync.log"));
+        let src = base.path().join("WPS");
+        let drive = base.path().join("Drive");
+        fs::create_dir_all(src.join("子目录")).unwrap();
+        fs::create_dir(&drive).unwrap();
+        fs::write(src.join("子目录/文件.docx"), "v1").unwrap();
+        store
+            .update_with(|c| {
+                c.gdrive_local_root = drive.display().to_string();
+                c.pairs[0].local_wps_dir = src.display().to_string();
+                c.pairs[0].sync_mode = PairSyncMode::WpsBridge;
+            })
+            .unwrap();
+        let probe = StubProbe::new(false);
+        let engine = SyncEngine::with_network_probe(store.clone(), logger, probe.clone());
+        probe.status.write().unwrap().online = false;
+        assert!(!engine.sync_now("offline").await);
+        assert_eq!(engine.snapshot().status, SyncStatusCode::Offline);
+        assert!(!drive.join("WPS Docs").exists());
+        probe.status.write().unwrap().online = true;
+        assert!(engine.sync_now("reconnect").await);
+        let target = drive.join("WPS Docs/子目录/文件.docx");
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+        let unplugged = base.path().join("unplugged");
+        fs::rename(&src, &unplugged).unwrap();
+        assert!(!engine.sync_now("missing").await);
+        assert!(target.exists());
+        store.update_with(|c| c.sync_enabled = false).unwrap();
+        fs::rename(&unplugged, &src).unwrap();
+        fs::write(src.join("子目录/文件.docx"), "v2 revised").unwrap();
+        store.update_with(|c| c.sync_enabled = true).unwrap();
+        assert!(engine.sync_now("resume").await);
+        assert_eq!(fs::read(&target).unwrap(), b"v2 revised");
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "wps-gdrive-sync",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "description": "Ultra-lightweight Tauri v2 + Rust desktop tray app (macOS & Windows 11) for true real-time folder-mirroring sync between local WPS Cloud Docs and Google Drive.",
   "scripts": {

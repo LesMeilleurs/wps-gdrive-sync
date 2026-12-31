@@ -383,7 +383,7 @@ impl DriveApiClient {
             .bearer_auth(&token)
             .query(&[
                 ("q", q.as_str()),
-                ("fields", "files(id,name)"),
+                ("fields", "files(id,name,mimeType)"),
                 ("pageSize", "5"),
             ])
             .send()

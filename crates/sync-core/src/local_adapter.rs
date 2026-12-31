@@ -55,6 +55,7 @@ pub struct LocalSyncOptions<'a> {
     pub bulk_delete_threshold: usize,
     pub bulk_delete_ratio_percent: u8,
     pub force_allow_bulk_delete: bool,
+    pub approved_paths: Option<&'a [String]>,
     pub ai_pullback_enabled: bool,
     pub ai_pullback_subfolder: &'a str,
     pub cancel_flag: &'a AtomicBool,
@@ -189,19 +190,11 @@ pub(crate) fn delete_path_with_policy(
     }
     match policy {
         DeletePolicy::Trash => {
-            if trash::delete(path).is_ok() {
-                return Ok(());
-            }
-            // Fallback to permanent delete on virtual mounts that don't support OS Trash
-            if is_dir {
-                fs::remove_dir_all(path).map_err(|e| format!("删除目录失败: {e}"))
-            } else {
-                fs::remove_file(path).map_err(|e| format!("删除文件失败: {e}"))
-            }
+            trash::delete(path).map_err(|e| format!("移入回收站失败，已保留文件：{e}"))
         }
         DeletePolicy::Permanent => {
             if is_dir {
-                fs::remove_dir_all(path).map_err(|e| format!("删除目录失败: {e}"))
+                fs::remove_dir(path).map_err(|e| format!("删除目录失败: {e}"))
             } else {
                 fs::remove_file(path).map_err(|e| format!("删除文件失败: {e}"))
             }
@@ -465,6 +458,15 @@ where
     FP: FnMut(SyncProgress),
     FA: FnMut(SyncActivityItem),
 {
+    if opts.pair.sync_mode == PairSyncMode::WpsBridge {
+        return crate::bridge::run(
+            opts,
+            on_progress,
+            on_activity,
+            Utc::now().timestamp(),
+            |path| delete_path_with_policy(path, &DeletePolicy::Trash, false),
+        );
+    }
     let local_root = PathBuf::from(&opts.pair.local_wps_dir);
     if !local_root.exists() || !local_root.is_dir() {
         return Err(format!("本地 WPS 目录不存在或不可访问：{}", local_root.display()));
@@ -1115,6 +1117,9 @@ where
             return Err("同步已取消".to_string());
         }
         let dst = canon_target.join(rel_dir);
+        if dst.read_dir().map_err(|e| e.to_string())?.next().is_some() {
+            continue;
+        }
         delete_path_with_policy(&dst, opts.delete_policy, true)?;
         folders_deleted += 1;
         completed_ops += 1;

@@ -88,7 +88,7 @@ jobs:
             find "$APP/Contents/Resources" -type f -perm +111 -exec codesign --force --sign - --timestamp=none {} \;
             codesign --force --deep --sign - --timestamp=none "$APP"
             codesign --verify --deep --strict --verbose=2 "$APP"
-            xattr -cr "$APP"
+          > macOS 构建未经公证。请先核对来源，也可以在本机从源代码构建。
 
             ditto -c -k --sequesterRsrc --keepParent "$APP" \
               "dist-release/WPS-Drive-Sync-${VERSION}-macOS-${NAME}.zip"
@@ -182,16 +182,13 @@ jobs:
           ls -lh release-files/
 
           cat << EOF > release-notes.md
-          ## WPS Drive Sync ${TAG_NAME}（多端防误删 · 双存储按日期归档 · 办公文档白名单）
+          ## WPS Drive Sync ${TAG_NAME}
 
-          基于 **Rust 原生同步引擎 + Tauri v2 系统原生 WebView**，专为「多台家庭电脑（台式机 + 笔记本）协同编辑 WPS 文档」优化升级。
-
-          ### v2.1 核心升级亮点
-          - **三方状态快照（彻底解决多电脑切换误提示删除）**：每台电脑独立维护本地同步基线快照。其他电脑新写、本机 WPS 尚未缓存下来的云端文件**绝不删除、不再弹窗打扰**；同时内置**防旧盖新保护**，防止本机旧缓存反向覆盖云端新版。
-          - **双存储方案 + 按日期归档模式**：支持同一 Google Drive 下建立多套存储任务（允许不同目标目录间重复）——例如「WPS 自动同步目录 → \`WPS Docs\`（安全镜像或双向同步）」+「WPS 云文档缓存 → \`WPS 云文档缓存\`（**按日期归档模式**，只增不删，自动拍平 WPS 杂乱哈希目录为 \`YYYY-MM-DD/文件名\`，同内容去重不重复传）」。
-          - **办公文档白名单（默认开启，可自定义）**：默认仅同步 Word（doc/docx/wps）、Excel（xls/xlsx/et/csv）、PPT（ppt/pptx/dps）、PDF、电子公文（ceb/cebx/ofd）、Visio/导图（vsd/vsdx/xmind/drawio）、TXT/Markdown 与常见图片格式，彻底过滤 WPS 各类数据库、日志、临时缓存杂项文件。
-          - **非阻塞防误删护栏 & 三种处置动作**：即便触发批量删除护栏，其余新增与修改照常完成同步；待处理横幅支持「**保留云端并跳过**（不再重复弹窗）」「**从云端拉回本机**」「**确认同步删除**」一键处置。
-          - **macOS 签名加固**：内置完整 ad-hoc 签名与严格校验，修复 macOS 提示“文件已损坏”的问题。
+          ### WPS 合并同步
+          - 在个人电脑使用 WPS 官方客户端合并同步已有云文件夹，再用向导预览并单向写入 Google Drive 桌面端。
+          - 合并镜像只管理自身复制的文件。源文件连续缺失满 24 小时且至少三次扫描后，尝试移入回收站。空来源和批量删除需要人工确认。
+          - 升级保留原任务。请先停用重叠的旧任务，并用独立的空目标目录测试。
+          - 缓存日期归档、传统镜像、双向同步和 Google API 选项继续保留。合并镜像仅支持桌面端。
 
           ### 下载说明
           - **macOS (Apple Silicon M1–M4)**：\`WPS-Drive-Sync-*-macOS-arm64.dmg\` / \`-arm64.zip\`
@@ -199,7 +196,7 @@ jobs:
           - **Windows 11 (x64 安装版)**：\`WPS-Drive-Sync-*-Windows-x64-Setup.exe\`
           - **Windows 11 (x64 单文件绿色便携版)**：\`WPS-Drive-Sync-*-Windows-x64-Portable.exe\`
 
-          > **macOS 首次打开提示**：由于开源构建未使用付费 Apple Developer 证书公证，拖入「应用程序」后如提示“无法验证开发者”，请在终端运行一次：\`xattr -cr "/Applications/WPS Drive Sync.app"\`。
+          > macOS 构建未经公证。请先核对来源，也可以在本机从源代码构建。
           EOF
 
           if gh release view "$TAG_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
